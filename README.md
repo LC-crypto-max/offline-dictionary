@@ -35,7 +35,7 @@ curl -i -G --data-urlencode "word=苹果" http://127.0.0.1:8080/api/v1/lookup
 | --- | --- |
 | `main.go` | 启动服务和注册路由 |
 | `lookup.go` | 校验参数、回显词语，统一写入 JSON 响应并记录写入错误 |
-| `dictionary.go` | 预留的词库读取和匹配模块 |
+| `dictionary.go` | 创建内存词典、追加释义和按词查询 |
 
 ## 准备词库
 
