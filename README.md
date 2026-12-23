@@ -2,7 +2,7 @@
 
 用 Go 标准库搭建的中译英查词 API。目标是在无法访问外网的服务器上，用本地 CC-CEDICT 词库查询中文词语的英文释义。
 
-**当前已完成参数校验和 JSON 回显。** `GET /api/v1/lookup` 会去掉 `word` 首尾的空白字符。返回 200 表示参数有效，尚未查询词库。下一步计划先用少量样例验证内存查询，再接入本地词库。
+**当前已完成内存样例词典与 HTTP 查词链路接入。** `GET /api/v1/lookup` 会去掉 `word` 首尾的空白字符并在内存词典中查询，命中返回 200 及英文释义列表，空值返回 400，未收录返回 404。下一步计划接入本地 CC-CEDICT 词库解析与加载。
 
 ## 本地运行
 
@@ -24,8 +24,10 @@ curl -i -G --data-urlencode "word=苹果" http://127.0.0.1:8080/api/v1/lookup
 
 | 查询参数 | HTTP 状态码 | JSON 响应 |
 | --- | --- | --- |
-| `word=苹果` 或 `word=%20苹果%20` | 200 | `{"word":"苹果"}` |
+| `word=苹果` 或 `word=%20苹果%20` | 200 | `{"word":"苹果","translations":["apple"]}` |
+| `word=光` | 200 | `{"word":"光","translations":["light","ray","brightness"]}` |
 | 缺少 `word`、值为空或只有空白字符 | 400 | `{"error":"word is empty"}` |
+| 有效但未收录的词语 | 404 | `{"error":"word not found"}` |
 
 重复传入 `word` 时，当前取第一个值。
 
@@ -33,8 +35,8 @@ curl -i -G --data-urlencode "word=苹果" http://127.0.0.1:8080/api/v1/lookup
 
 | 文件 | 用途 |
 | --- | --- |
-| `main.go` | 启动服务和注册路由 |
-| `lookup.go` | 校验参数、回显词语，统一写入 JSON 响应并记录写入错误 |
+| `main.go` | 启动服务、装配内存词典并通过依赖注入注册路由 |
+| `lookup.go` | 参数校验、通过 `lookupHandler` 查词并统一写入 JSON 响应 |
 | `dictionary.go` | 创建内存词典、追加释义和按词查询 |
 
 ## 准备词库

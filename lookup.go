@@ -11,11 +11,17 @@ type ErrorResponse struct {
 	//使用json工具+序列化，才能解析出小写
 	Error string `json:"error"`
 }
-type lookupResponse struct {
-	Word string `json:"word"`
+type LookupResponse struct {
+	Word         string   `json:"word"`
+	Translations []string `json:"translations"`
 }
 
-func lookup(w http.ResponseWriter, r *http.Request) {
+type lookupHandler struct {
+	dict *dict
+}
+
+// 使用receive进行挂载，成为结构体函数
+func (h *lookupHandler) lookup(w http.ResponseWriter, r *http.Request) {
 	// 在这里接入你的查词逻辑和响应格式。
 	//GO中的HTTP对象声明方法
 	word := r.URL.Query().Get("word")
@@ -28,8 +34,17 @@ func lookup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "word is empty"})
 		return
 	}
+	//临时变量接收h的指针
+	//temp := h.dict
+	//两个变量res和ok接受结果，供下面使用
+	res, ok := h.dict.find(word)
 
-	writeJSON(w, http.StatusOK, lookupResponse{Word: word})
+	if !ok {
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "word not found"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, LookupResponse{Word: word, Translations: res})
 
 }
 
@@ -41,7 +56,7 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.WriteHeader(status)
 
 	encoder := json.NewEncoder(w)
-	//使用err接受任意对象
+	//接收Encode返回的错误
 	err := encoder.Encode(data)
 	//此处是nil判空
 	if err != nil {
