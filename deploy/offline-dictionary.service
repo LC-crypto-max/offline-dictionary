@@ -1,0 +1,27 @@
+[Unit]
+Description=Offline Chinese-English Dictionary HTTP API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/offline-dictionary
+Environment=ADDR=127.0.0.1:8080
+Environment=DICT_PATH=/opt/offline-dictionary/data/cedict_1_0_ts_utf-8_mdbg.zip
+Environment=CUSTOM_DICT_PATH=/opt/offline-dictionary/data/custom_entries.jsonl
+Environment=ACCESS_LOG=false
+# 如需限制 POST /api/v1/lookup 写权限，取消下面注释并替换为强口令
+# Environment=WRITE_TOKEN=replace-with-strong-token
+ExecStart=/opt/offline-dictionary/offline-dictionary
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+# 基础安全加固（ProtectSystem=full 允许写入 /opt/offline-dictionary/data）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

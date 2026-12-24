@@ -1,65 +1,310 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	contentTypeJSON = "application/json; charset=utf-8"
+	maxAddBodyBytes = 16 * 1024 // 单次新增释义请求体上限 16 KB
+	maxPooledBufCap = 64 * 1024
+)
+
+var (
+	respWordEmpty    = []byte("{\"error\":\"word is empty\"}\n")
+	respWordNotFound = []byte("{\"error\":\"word not found\",\"hint\":\"可通过 POST /api/v1/lookup 提交 {\\\"word\\\":\\\"...\\\",\\\"translations\\\":[\\\"...\\\"]} 新增释义\"}\n")
+	respUnauthorized = []byte("{\"error\":\"unauthorized\"}\n")
+	respInvalidJSON  = []byte("{\"error\":\"invalid json body\"}\n")
+	respBodyTooLarge = []byte("{\"error\":\"request body too large\"}\n")
+	respTransEmpty   = []byte("{\"error\":\"translations is empty\"}\n")
+	respPersistErr   = []byte("{\"error\":\"failed to persist translation\"}\n")
 )
 
 type ErrorResponse struct {
-	//使用json工具+序列化，才能解析出小写
 	Error string `json:"error"`
+	Hint  string `json:"hint,omitempty"`
 }
+
 type LookupResponse struct {
 	Word         string   `json:"word"`
 	Translations []string `json:"translations"`
 }
 
+type AddTranslationRequest struct {
+	Word         string   `json:"word"`
+	Translation  string   `json:"translation"`
+	Translations []string `json:"translations"`
+}
+
+type HealthResponse struct {
+	Status      string `json:"status"`
+	Entries     int    `json:"entries"`
+	Headwords   int    `json:"headwords"`
+	CustomWords int    `json:"custom_words"`
+}
+
 type lookupHandler struct {
-	dict *dict
+	dict       *dict
+	stats      loadStats
+	writeToken string
 }
 
-// 使用receive进行挂载，成为结构体函数
+var jsonBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
+}
+
 func (h *lookupHandler) lookup(w http.ResponseWriter, r *http.Request) {
-	// 在这里接入你的查词逻辑和响应格式。
-	//GO中的HTTP对象声明方法
-	word := r.URL.Query().Get("word")
-	//使用trimSpace去除首尾空白字符
-	word = strings.TrimSpace(word)
-
-	//条件语句不需要加小括号
+	word := strings.TrimSpace(extractWordParam(r.URL.RawQuery))
 	if word == "" {
-		//统一方法调用，400状态码
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "word is empty"})
+		writeRawJSON(w, http.StatusBadRequest, respWordEmpty)
 		return
 	}
-	//临时变量接收h的指针
-	//temp := h.dict
-	//两个变量res和ok接受结果，供下面使用
+
 	res, ok := h.dict.find(word)
-
 	if !ok {
-		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "word not found"})
+		writeRawJSON(w, http.StatusNotFound, respWordNotFound)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, LookupResponse{Word: word, Translations: res})
-
+	writeLookupResponse(w, http.StatusOK, word, res)
 }
 
-// 此处interface类似最高的object，可接受任意对象
-func writeJSON(w http.ResponseWriter, status int, data any) {
-	//同类型的首部设置及写入
-	w.Header().Set("content-type", "application/json; charset=utf-8")
-	//写入首部
-	w.WriteHeader(status)
+func (h *lookupHandler) addTranslation(w http.ResponseWriter, r *http.Request) {
+	if !h.authorizeWrite(r) {
+		writeRawJSON(w, http.StatusUnauthorized, respUnauthorized)
+		return
+	}
 
-	encoder := json.NewEncoder(w)
-	//接收Encode返回的错误
-	err := encoder.Encode(data)
-	//此处是nil判空
+	r.Body = http.MaxBytesReader(w, r.Body, maxAddBodyBytes)
+	var req AddTranslationRequest
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeRawJSON(w, http.StatusRequestEntityTooLarge, respBodyTooLarge)
+			return
+		}
+		writeRawJSON(w, http.StatusBadRequest, respInvalidJSON)
+		return
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeRawJSON(w, http.StatusBadRequest, respInvalidJSON)
+		return
+	}
+
+	word := strings.TrimSpace(req.Word)
+	if word == "" {
+		writeRawJSON(w, http.StatusBadRequest, respWordEmpty)
+		return
+	}
+
+	candidates := make([]string, 0, len(req.Translations)+1)
+	if req.Translation != "" {
+		candidates = append(candidates, req.Translation)
+	}
+	candidates = append(candidates, req.Translations...)
+
+	cleaned := cleanMeanings(candidates)
+	if len(cleaned) == 0 {
+		writeRawJSON(w, http.StatusBadRequest, respTransEmpty)
+		return
+	}
+
+	merged, created, addedCount, err := h.dict.addCustomTranslation(word, cleaned)
 	if err != nil {
+		log.Printf("写入自定义释义失败: word=%q err=%v", word, err)
+		writeRawJSON(w, http.StatusInternalServerError, respPersistErr)
+		return
+	}
+
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	log.Printf("自定义释义已更新: word=%q created=%v added=%d total=%d", word, created, addedCount, len(merged))
+	writeLookupResponse(w, status, word, merged)
+}
+
+func (h *lookupHandler) authorizeWrite(r *http.Request) bool {
+	if h.writeToken == "" {
+		return true
+	}
+	provided := strings.TrimSpace(r.Header.Get("X-API-Token"))
+	if provided == "" {
+		auth := r.Header.Get("Authorization")
+		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+			provided = strings.TrimSpace(auth[7:])
+		}
+	}
+	return len(provided) == len(h.writeToken) &&
+		subtle.ConstantTimeCompare([]byte(provided), []byte(h.writeToken)) == 1
+}
+
+func (h *lookupHandler) healthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, HealthResponse{
+		Status:      "ok",
+		Entries:     h.stats.LinesParsed,
+		Headwords:   h.dict.size(),
+		CustomWords: h.dict.customCount(),
+	})
+}
+
+// extractWordParam 直接从 RawQuery 中提取第一个 word 参数值，避免为每次查询分配 url.Values map。
+func extractWordParam(rawQuery string) string {
+	for rawQuery != "" {
+		var part string
+		if idx := strings.IndexByte(rawQuery, '&'); idx >= 0 {
+			part = rawQuery[:idx]
+			rawQuery = rawQuery[idx+1:]
+		} else {
+			part = rawQuery
+			rawQuery = ""
+		}
+		if part == "" {
+			continue
+		}
+		eq := strings.IndexByte(part, '=')
+		var key, val string
+		if eq >= 0 {
+			key = part[:eq]
+			val = part[eq+1:]
+		} else {
+			key = part
+		}
+		if key != "word" {
+			if strings.IndexByte(key, '%') < 0 && strings.IndexByte(key, '+') < 0 {
+				continue
+			}
+			unescapedKey, err := url.QueryUnescape(key)
+			if err != nil || unescapedKey != "word" {
+				continue
+			}
+		}
+		if strings.IndexByte(val, '%') < 0 && strings.IndexByte(val, '+') < 0 {
+			return val
+		}
+		unescapedVal, err := url.QueryUnescape(val)
+		if err != nil {
+			return ""
+		}
+		return unescapedVal
+	}
+	return ""
+}
+
+// writeLookupResponse 使用 sync.Pool 复用缓冲并零反射拼装 RFC 8259 兼容 JSON，降低热路径延迟与堆分配。
+func writeLookupResponse(w http.ResponseWriter, status int, word string, translations []string) {
+	bufPtr := jsonBufPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+
+	buf = append(buf, `{"word":`...)
+	buf = appendJSONString(buf, word)
+	buf = append(buf, `,"translations":[`...)
+	for i, tr := range translations {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONString(buf, tr)
+	}
+	buf = append(buf, "]}\n"...)
+
+	writeRawJSON(w, status, buf)
+
+	if cap(buf) <= maxPooledBufCap {
+		*bufPtr = buf[:0]
+		jsonBufPool.Put(bufPtr)
+	}
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, payload []byte) {
+	h := w.Header()
+	h.Set("Content-Type", contentTypeJSON)
+	h.Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(status)
+	if _, err := w.Write(payload); err != nil {
+		log.Printf("写入响应失败: %v", err)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", contentTypeJSON)
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(data); err != nil {
 		log.Printf("Encode 失败: %v", err)
 	}
+}
+
+const hexDigits = "0123456789abcdef"
+
+// appendJSONString 将字符串按 RFC 8259 规则编码并追加到 dst（含首尾双引号）。
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		if start < i {
+			dst = append(dst, s[start:i]...)
+		}
+		switch c {
+		case '"':
+			dst = append(dst, '\\', '"')
+		case '\\':
+			dst = append(dst, '\\', '\\')
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0x0f])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{
+			ResponseWriter: w,
+			status:         http.StatusOK,
+		}
+		next.ServeHTTP(rec, r)
+		log.Printf("%s %s %d %s", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Microsecond))
+	})
 }

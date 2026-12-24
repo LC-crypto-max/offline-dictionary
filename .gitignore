@@ -1,8 +1,9 @@
 # 本地词库数据（体积较大且单独遵循 CC BY-SA 4.0，不纳入代码仓库）
 /data/
 
-# 编译产物
+# 编译与发布产物
 /bin/
+/dist/
 /offline-dictionary
 /offline-dictionary.exe
 

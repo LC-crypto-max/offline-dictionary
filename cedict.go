@@ -1,61 +1,171 @@
 package main
 
 import (
+	"archive/zip"
+	"bufio"
 	"errors"
+	"fmt"
 	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
 )
 
-// errNotImplemented 用于标记尚未实现的占位函数，实现完成后可移除。
-var errNotImplemented = errors.New("cedict loader not implemented")
-
 // cedictEntry 表示从 CC-CEDICT 单行文本解析出的结构化词条。
-// 通用格式参考：繁体词头 简体词头 [pin1 yin1] /释义1/释义2/
+// 通用格式：繁体词头 简体词头 [pin1 yin1] /释义1/释义2/
 type cedictEntry struct {
-	Traditional string   // 繁体词头
-	Simplified  string   // 简体词头
-	Pinyin      string   // 拼音（首版接口暂不返回，可按需保留或忽略）
-	Meanings    []string // 英文释义列表
+	Traditional string
+	Simplified  string
+	Pinyin      string
+	Meanings    []string
 }
 
-// parseCEDICTLine 解析 CC-CEDICT 的单行文本（纯函数，不依赖文件 I/O，便于单元测试）。
-//
-// 返回值约定（3 种状态）：
-//   - (entry, true, nil)  ：解析出一条有效词条
-//   - (zero, false, nil)  ：应跳过的非词条行（例如空行、以 '#' 开头的注释行）
-//   - (zero, false, err)  ：格式异常的坏行（由上层决定记录跳过还是中止加载）
+// loadStats 记录一次词库加载的统计信息。
+type loadStats struct {
+	LinesParsed   int // 成功解析的基线词条行数
+	Headwords     int // 索引词头总数（含简繁）
+	SkippedLines  int // 跳过的格式异常行数
+	CustomRecords int // 启动时重放的自定义增量记录数
+}
+
+// parseCEDICTLine 解析 CC-CEDICT 单行文本。
+// 返回值约定：
+//   - (entry, true, nil)  ：有效词条
+//   - (zero, false, nil)  ：空行或 '#' 注释行，应跳过
+//   - (zero, false, err)  ：格式异常的坏行
 func parseCEDICTLine(line string) (cedictEntry, bool, error) {
-	// TODO(阶段⑤-1): 清理行首尾空白（注意 Windows CRLF 的 '\r'），空行与 '#' 注释行返回 (zero, false, nil)。
+	line = strings.TrimPrefix(line, "\uFEFF")
+	line = strings.TrimSpace(line)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return cedictEntry{}, false, nil
+	}
 
-	// TODO(阶段⑤-2): 拆出词头部分（繁体、简体）、方括号中的拼音 [..] 和斜杠包裹的释义 /.../。
+	openBracket := strings.IndexByte(line, '[')
+	closeBracket := strings.IndexByte(line, ']')
+	if openBracket <= 0 || closeBracket <= openBracket {
+		return cedictEntry{}, false, errors.New("缺少合法的拼音方括号 [...]")
+	}
 
-	// TODO(阶段⑤-3): 按 '/' 切分英文释义，清洗每条释义首尾空白并过滤空段；若无有效释义则返回格式错误。
+	headwords := strings.Fields(line[:openBracket])
+	if len(headwords) != 2 {
+		return cedictEntry{}, false, fmt.Errorf("词头字段数异常，期望 2 个（繁体 简体），实际 %d 个", len(headwords))
+	}
 
-	// TODO(阶段⑤-4): 返回组装好的 cedictEntry, true, nil。
-	
-	_ = line
-	return cedictEntry{}, false, errNotImplemented
+	pinyin := strings.TrimSpace(line[openBracket+1 : closeBracket])
+	rest := strings.TrimSpace(line[closeBracket+1:])
+	if len(rest) < 2 || !strings.HasPrefix(rest, "/") || !strings.HasSuffix(rest, "/") {
+		return cedictEntry{}, false, errors.New("释义未以 '/' 包裹")
+	}
+
+	rawMeanings := strings.Split(rest[1:len(rest)-1], "/")
+	meanings := make([]string, 0, len(rawMeanings))
+	for _, raw := range rawMeanings {
+		m := strings.TrimSpace(raw)
+		if m != "" {
+			meanings = append(meanings, m)
+		}
+	}
+	if len(meanings) == 0 {
+		return cedictEntry{}, false, errors.New("词条未包含有效英文释义")
+	}
+
+	return cedictEntry{
+		Traditional: headwords[0],
+		Simplified:  headwords[1],
+		Pinyin:      pinyin,
+		Meanings:    meanings,
+	}, true, nil
 }
 
-// loadCEDICT 从任意 io.Reader 流式读取词库并构建内存词典 *dict。
-// 接收 io.Reader 而不是文件路径，是为了方便在单元测试中用 strings.NewReader 传入虚构样例。
-func loadCEDICT(r io.Reader) (*dict, error) {
-	// TODO(阶段⑤-1): 使用 newDict() 初始化词典，并用 bufio.NewScanner(r) 逐行扫描。
-	// TODO(阶段⑤-2): 对每一行调用 parseCEDICTLine(line)：
-	//   - 若 err != nil：按你的策略决定是记录行号并跳过，还是直接返回错误中止。
-	//   - 若 !ok：跳过注释行/空行。
-	//   - 若 ok：按你的简繁索引与去重策略，调用 d.add(...) 写入内存词典。
-	// TODO(阶段⑤-3): 扫描循环结束后，务必检查 scanner.Err()，防止读取中途发生 I/O 错误被静默吞掉。
-	// TODO(阶段⑤-4): 返回构建完成的 *dict 与 nil。
-	_ = r
-	return nil, errNotImplemented
+// loadCEDICT 从任意 io.Reader 流式解析 CC-CEDICT 并构建紧凑只读内存词典。
+// 预分配构建表，解析完成后调用 compact() 压缩为单块 arena 与无指针偏移表。
+func loadCEDICT(r io.Reader) (*dict, loadStats, error) {
+	builder := newDictBuilder(200000)
+	var stats loadStats
+
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	lineNum := 0
+	for scanner.Scan() {
+		lineNum++
+		entry, ok, err := parseCEDICTLine(scanner.Text())
+		if err != nil {
+			stats.SkippedLines++
+			log.Printf("警告: 词库第 %d 行格式异常已跳过: %v", lineNum, err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+
+		builder.add(entry.Simplified, entry.Meanings...)
+		if entry.Traditional != entry.Simplified {
+			builder.add(entry.Traditional, entry.Meanings...)
+			builder.recordAliasHint(entry.Traditional, entry.Simplified)
+		}
+		stats.LinesParsed++
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, stats, fmt.Errorf("扫描词库内容失败: %w", err)
+	}
+	if stats.LinesParsed == 0 {
+		return nil, stats, errors.New("词库中未解析到任何有效词条")
+	}
+
+	base := builder.compact()
+	d := newDictFromBase(base, "")
+	stats.Headwords = d.size()
+	return d, stats, nil
 }
 
-// loadCEDICTFile 打开本地词库文件并委托 loadCEDICT 完成加载。
-// 文件不存在、无权限或读取失败属于启动阶段错误，应原样返回给 main() 处理。
-func loadCEDICTFile(path string) (*dict, error) {
-	// TODO(阶段⑥-1): 使用 os.Open(path) 打开本地文件，失败时返回带路径上下文的错误。
-	// TODO(阶段⑥-2): 使用 defer f.Close() 确保文件句柄释放。
-	// TODO(阶段⑥-3): 调用 loadCEDICT(f) 并返回结果。
-	_ = path
-	return nil, errNotImplemented
+// loadCEDICTFile 加载本地词库文件，自动识别普通 .u8/.txt 文本与 .zip 压缩包。
+func loadCEDICTFile(path string) (*dict, loadStats, error) {
+	if strings.EqualFold(filepath.Ext(path), ".zip") {
+		return loadCEDICTZip(path)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, loadStats{}, fmt.Errorf("打开词库文件 %q 失败: %w", path, err)
+	}
+	defer f.Close()
+
+	return loadCEDICT(f)
+}
+
+func loadCEDICTZip(path string) (*dict, loadStats, error) {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, loadStats{}, fmt.Errorf("打开词库压缩包 %q 失败: %w", path, err)
+	}
+	defer zr.Close()
+
+	var target *zip.File
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || strings.HasPrefix(f.Name, "__MACOSX/") {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(f.Name))
+		if ext == ".u8" {
+			target = f
+			break
+		}
+		if ext == ".txt" && target == nil {
+			target = f
+		}
+	}
+	if target == nil {
+		return nil, loadStats{}, fmt.Errorf("压缩包 %q 中未找到 .u8 或 .txt 词库文件", path)
+	}
+
+	rc, err := target.Open()
+	if err != nil {
+		return nil, loadStats{}, fmt.Errorf("读取压缩包内文件 %q 失败: %w", target.Name, err)
+	}
+	defer rc.Close()
+
+	return loadCEDICT(rc)
 }
