@@ -1,293 +1,276 @@
-# offline-dictionary
+# Offline Dictionary
 
-[![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![Dependencies](https://img.shields.io/badge/Dependencies-0%20(stdlib%20only)-2EA44F)](#)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-007d9c?logo=go&logoColor=white)](go.mod)
+[![License MIT](https://img.shields.io/badge/License-MIT-287745)](LICENSE)
 
-一个**零第三方依赖**、面向离线与内网部署的高性能**中译英查词 HTTP API 服务**。
+**离线中英词典服务** · A self-hosted Chinese–English dictionary API written in Go.
 
-使用纯 Go 标准库实现，支持将多个异构开源与自定义词库（CC-CEDICT、Kaikki.org En-Wiktionary 中文词库、TSV/CSV/JSONL）离线编译为紧凑二进制索引 `.odict(.gz)`，并在运行期提供无锁微秒级查词与增量词条持久化能力。
+把本地词表编译成可部署的索引，通过 HTTP 查询中文词语、专业术语和固定表达的英文译法。服务只使用 Go 标准库，运行时无需外部数据库或在线翻译服务。
 
----
+[快速开始](#快速开始) · [HTTP API](#http-api) · [词库与索引](#词库与索引) · [工作原理](#工作原理) · [部署](#部署) · [参与贡献](#参与贡献) · [许可](#许可)
 
-## 核心亮点
-
-- **零外部依赖，单二进制交付**：`CGO_ENABLED=0` 静态交叉编译，单个可执行文件同时提供 `serve`（HTTP 服务）、`build`（多源词库离线编译器）与 `compact`（增量日志压缩）三个子命令。
-- **多词库优先级叠加**：支持通过 `-dict` 或 `-dict-dir`（如 `10-custom.tsv`、`50-cedict.zip`、`80-kaikki-zh.jsonl.gz`）按优先级合并多个本地词库，自动去重并限制单条最大释义数。
-- **离线预编译**（`.odict` / `.odict.gz`）按固定词序打包并校验 CRC32。只加载一个预编译文件时可跳过临时构建表。多个静态来源需要重新合并、排序和打包。
-- **离线相关性打分与去噪排序**：在 `build`/加载阶段自动过滤 `CL:` 量词（含内联 `(CL:...)`）、`variant of`、`see also` 等词典噪音，结合**多词库共识投票 + 来源权威权重 + 简洁度/专名降权 + 内置高频英文词加权**综合打分排序；查词默认只返回最可能的 1 条（`limit=1`）并直出 `best` 字段，运行期零额外打分开销。
-- **低内存、低 GC 扫描与无锁读路径**：
-  - **基线层**将词头和释义放进连续的 `arena`，用无指针的 `[]TextSpan` 记录区间。别名链或环中只有排序后释义逐项一致的词头才共享区间。GET 通过 `VisitMeaningsLimit` 直接遍历所需释义，避免创建完整结果切片。
-  - **增量层**使用 64 个分片和 `atomic.Pointer` 快照。写入串行处理，配置持久化时先同步日志，再复制并替换目标分片。复制量取决于分片内的实际词头数。
-- **生产运维就绪**：提供 `/healthz` 健康检查、可选 `WRITE_TOKEN` 写鉴权、请求体上限与超时保护、`SIGINT`/`SIGTERM` 优雅停机及 `systemd` 服务模板。
-
----
-
-## 架构概览
-
-```mermaid
-flowchart LR
-    subgraph Offline["离线构建阶段 (offline-dictionary build)"]
-        S1["自定义 TSV / CSV / JSONL"]
-        S2["CC-CEDICT (.u8 / .zip)"]
-        S3["Kaikki.org Wiktionary (.jsonl.gz)"]
-        S1 & S2 & S3 --> L["internal/loader<br/>多格式解析 + 优先级合并"]
-        L --> B["internal/dict.Builder<br/>去噪 + 综合打分排序 + 共享区间压缩"]
-        B --> C["internal/codec<br/>序列化 + CRC32"]
-        C --> O[("dictionary.odict.gz")]
-    end
-
-    subgraph Runtime["运行期服务 (offline-dictionary serve)"]
-        O -->|"单文件直载 BaseIndex"| BASE["只读基线层<br/>arena + noscan TextSpan 池"]
-        WAL[("custom_entries.jsonl")] -->|"O(N) 分片重放"| SHARDS["64 分片 COW 增量层<br/>atomic.Pointer 无锁读"]
-        HTTP["internal/server<br/>GET / POST /api/v1/lookup"] -->|"增量未命中时查询基线"| BASE
-        HTTP -->|"优先命中增量"| SHARDS
-        HTTP -->|"Write-Ahead fsync"| WAL
-    end
-```
-
----
-
-多源投票按来源编号去重。前 64 个来源用位图计数，后续来源按需分配独立集合。来源顺序影响权重，比较构建结果时应固定输入顺序、编译选项和工具链。旧索引若已丢失别名释义，需要从原始输入重新构建才能恢复。
-
-## 性能基准
-
-以下为历史测量数据（CC-CEDICT，125,621 条词条 / 198,997 简繁词头 / 202,530 释义）。内存遍历、HTTP 请求和启动加载的测量范围不同。评估新版本时应分别比较累计分配量、加载峰值和 GC 后存活堆，并保持输入与环境相同。
-
-| 指标 | 实测结果 |
+| 使用场景 | 对应能力 |
 | --- | --- |
-| 预编译 `.odict` 直载耗时（10.96 MB） | **~13 ms**（分配 ~14.8 MB / 532 allocs） |
-| 预编译 `.odict.gz` 直载耗时（5.70 MB） | **~72 ms** |
-| 常驻堆内存增量（`HeapAlloc`） | **~14.5 MB**（新增 `HeapObjects` ~500 个） |
-| 内存查词热路径（`VisitMeanings`） | **~13.8 ns/op，0 B/op，0 allocs/op** |
-| 完整 HTTP 查词（`GET /api/v1/lookup`，默认 `limit=1`） | **~2.3 μs/op** |
-| 10,000 条自定义增量启动重放 | **~8–10 ms**（$O(N)$ 分片批量发布） |
+| 在内网应用中查词 | 默认返回首选释义，也可获取多个候选 |
+| 维护团队术语表 | 合并多份词表，通过 API 补充译法，重启后重放增量日志 |
+| 在离线设备上部署 | 在开发机编译索引，目标机只需可执行文件、索引和可写的增量目录 |
 
----
+> **匹配范围**　服务去除输入首尾的空白后，按完整词头查找。示例词表把“请稍等”译为 “Please hold on.”，而“请再稍等一下”需要单独收录。当前版本不会自动分词、调整语序或为新句子补充介词。
 
 ## 快速开始
 
-### 环境要求
-
-- Go **1.22** 或更高版本（仅用于源码构建；运行静态二进制无任何外部依赖）。
-
-### 1. 构建与运行
+准备 Go 1.22 或更高版本。仓库不附带第三方词库，下面用两条示例数据完成第一次查询。请在新克隆的仓库中执行，以免覆盖同名示例文件。
 
 ```sh
-# 编译本地可执行文件
-go build -o bin/offline-dictionary ./cmd/offline-dictionary
-
-# 查看版本
-./bin/offline-dictionary version
-
-# 默认启动（自动探测 data/dicts.d/ -> data/dictionary.odict(.gz) -> data/cedict_*）
-./bin/offline-dictionary
-
-# 指定预编译词库或叠加多个词库（按传入顺序决定优先级）
-./bin/offline-dictionary -addr 127.0.0.1:8080 -dict data/dictionary.odict.gz
-./bin/offline-dictionary -dict data/10-custom.tsv -dict data/50-cedict.zip -dict data/80-kaikki-zh.jsonl.gz
-
-# 使用目录模式（按文件名字典序自动叠加）
-./bin/offline-dictionary -dict-dir data/dicts.d
+git clone https://github.com/LC-crypto-max/offline-dictionary.git
+cd offline-dictionary
 ```
 
-> Linux / macOS 亦可使用 `Makefile`：`make build`、`make test`、`make vet`、`make bench`。
+### 1. 构建并启动
 
-### 2. 离线编译多源词库（`build`）
-
-推荐在开发机或 CI 阶段将多源词库编译合并为单一 `.odict.gz`（或 `.odict`），再随发布包分发：
+**Linux / macOS**
 
 ```sh
-# 按优先级依次合并多个源文件
-./bin/offline-dictionary build \
-  -in data/sources/10-my-terms.tsv \
-  -in data/sources/50-cedict_1_0_ts_utf-8_mdbg.zip \
-  -in data/sources/80-kaikki.org-dictionary-Chinese.jsonl.gz \
-  -max-meanings 20 \
-  -out data/dictionary.odict.gz
-
-# 或直接编译整个目录（按文件名排序）
-./bin/offline-dictionary build -in-dir data/sources -out data/dictionary.odict.gz
+mkdir -p data
+printf '%s\n' 'word,translation' '车站,station' '请稍等,Please hold on.' > data/demo.csv
+go build -trimpath -o offline-dictionary ./cmd/offline-dictionary
+./offline-dictionary serve -dict data/demo.csv -custom-dict data/demo-changes.jsonl
 ```
 
-### 3. 压缩运行期增量文件（`compact`）
-
-长期通过 `POST /api/v1/lookup` 追加释义后，可离线对 `custom_entries.jsonl` 去重压缩（原子替换）：
-
-```sh
-./bin/offline-dictionary compact -custom-dict data/custom_entries.jsonl
-```
-
----
-
-## 词库扩充与格式说明
-
-所有静态词库格式均支持 `.gz` 透明解压，`.zip` 压缩包支持自动扫描内部受支持文件：
-
-| 格式 | 扩展名 | 说明与推荐来源 |
-| --- | --- | --- |
-| 预编译二进制 | `.odict` / `.odict.gz` | 由 `build` 命令生成，单文件直载省去重新构建索引的开销 |
-| CC-CEDICT | `.u8` / `.cedict` / `.zip` | [MDBG CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cedict)（通用精校基线，自动双索引简繁） |
-| Kaikki.org Wiktionary | `.jsonl` / `.jsonl.gz` | [Kaikki.org Chinese](https://kaikki.org/dictionary/Chinese/)（数十万现代词/短语/专名，自动过滤非中文与重定向噪音并抽取简繁变体，建议经 `build` 裁剪编译） |
-| 自定义 JSONL | `.jsonl` / `.jsonl.gz` | `{"word":"微服务","translations":["microservice"]}`，可选 `simplified`/`traditional` 字段 |
-| 自定义 TSV / CSV | `.tsv(.gz)` / `.csv(.gz)` | 支持 UTF-8 BOM、`#` 注释与可选表头（`word`/`simplified`/`traditional` + `translations`）；无表头时第 1 列为词头、第 2..N 列为释义，单列内可用 `\|` 分隔多释义 |
-
-TSV 示例：
-
-```tsv
-# 无表头自定义词库
-大模型	large language model|LLM
-向量库	vector database	embedding store
-```
-
-CSV 示例（带简繁表头）：
-
-```csv
-traditional,simplified,translations
-邊緣計算,边缘计算,edge computing
-雲原生,云原生,"cloud-native|cloud native"
-```
-
----
-
-## 配置项参考
-
-命令行参数优先于同名环境变量：
-
-| 命令行参数 | 环境变量 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `-addr` | `ADDR` | `127.0.0.1:8080` | HTTP 监听地址（内网开放可设为 `:8080`） |
-| `-dict` | `DICT_PATH` | 自动探测 | 静态词库路径，支持重复传参或逗号分隔 |
-| `-dict-dir` | `DICT_DIR` | 自动探测 `data/dicts.d` | 静态词库目录，按文件名字典序叠加加载 |
-| `-custom-dict` | `CUSTOM_DICT_PATH` | `data/custom_entries.jsonl` | 运行期新增释义的本地增量 JSONL 路径 |
-| `-max-meanings` | `MAX_MEANINGS` | `20` | 多词库合并时单条词头最大释义数（`0` 为不限制） |
-| `-write-token` | `WRITE_TOKEN` | 空（免鉴权） | 可选写接口令牌；配置后 `POST` 需带 `X-API-Token` 或 `Authorization: Bearer <token>` |
-| `-access-log` | `ACCESS_LOG` | `false` | 是否记录每条 HTTP 访问日志（错误与写入日志始终输出） |
-
----
-
-## HTTP API 参考
-
-### `GET /api/v1/lookup` — 查词
-
-支持参数：
-- `word`（必填）：待查中文词头（自动去首尾空白）。
-- `limit`（可选，默认 `1`）：返回释义条数上限；默认 `1` 只返回综合打分最高的 1 条，传 `limit=0` 返回全部已排序释义，传正整数（如 `limit=3`）返回前 N 条。
-
-```sh
-# 默认（limit=1）：仅返回最可能的 1 条释义与 best 字段
-curl -i -G --data-urlencode "word=苹果" http://127.0.0.1:8080/api/v1/lookup
-
-# 获取全部候选释义（已去噪并按相关性降序排列）
-curl -i -G --data-urlencode "word=苹果" --data-urlencode "limit=0" http://127.0.0.1:8080/api/v1/lookup
-```
-
-| 状态码 | 场景 | 响应示例 |
-| --- | --- | --- |
-| `200` | 命中（默认 `limit=1`） | `{"word":"苹果","best":"apple","translations":["apple"]}` |
-| `200` | 命中（`limit=0` 全量） | `{"word":"苹果","best":"apple","translations":["apple","Apple (American tech company)"]}` |
-| `400` | 缺少 `word` 或 `limit` 非法（负数/非整数） | `{"error":"word is empty"}` / `{"error":"invalid limit, expected non-negative integer"}` |
-| `404` | 未收录（附新增提交引导） | `{"error":"word not found","hint":"可通过 POST /api/v1/lookup 提交 {\"word\":\"...\",\"translations\":[\"...\"]} 新增释义"}` |
-
-### `POST /api/v1/lookup` — 新增 / 置顶自定义释义
-
-支持单条（`translation`）或多条（`translations`），自动去空白、去重并 `fsync` 落盘；新提交的释义会自动**置顶成为最新 `best`**：
-
-```sh
-curl -i -X POST http://127.0.0.1:8080/api/v1/lookup \
-  -H "Content-Type: application/json" \
-  -d '{"word":"苹果","translations":["Apple tech giant"]}'
-```
-
-- `201 Created`：新增全新词条，返回 `{"word":"...","best":"...","translations":[...]}`。
-- `200 OK`：给已有词置顶新增释义或幂等重复提交，返回合并去重后的最新列表。
-- `400` / `401` / `413`：参数或 JSON 非法 / 写令牌缺失或错误 / 请求体超过 `16 KB`。
-
-### `GET /healthz` — 健康检查
-
-```json
-{"status":"ok","entries":125621,"headwords":198997,"custom_words":0,"sources":1}
-```
-
----
-
-## Linux 离线打包与生产部署
-
-### 1. 生成离线发布包
-
-打包脚本会自动交叉编译 Linux 静态二进制，并默认将输入词库离线编译为 `data/dictionary.odict.gz`（传 `-NoCompile` 或 `COMPILE_ODICT=0` 可保留原始词库文件）：
+**Windows PowerShell**
 
 ```powershell
-# Windows 开发机：单基线打包
-.\scripts\package-linux.ps1 -Arch amd64 -DictFile ..\offline-dictionary\data\cedict_1_0_ts_utf-8_mdbg.zip
-
-# Windows 开发机：多源合并编译打包
-.\scripts\package-linux.ps1 -Arch amd64 -DictFiles .\10-custom.tsv,..\offline-dictionary\data\cedict_1_0_ts_utf-8_mdbg.zip,.\80-kaikki-zh.jsonl.gz
+New-Item -ItemType Directory -Force -Path data | Out-Null
+'word,translation', '车站,station', '请稍等,Please hold on.' | Set-Content -Encoding utf8 data/demo.csv
+go build -trimpath -o offline-dictionary.exe ./cmd/offline-dictionary
+.\offline-dictionary.exe serve -dict data/demo.csv -custom-dict data/demo-changes.jsonl
 ```
 
+### 2. 查询一个词
+
+保持服务运行，在另一个终端使用 curl 或 PowerShell 发起请求。
+
 ```sh
-# Linux / macOS 开发机
-./scripts/package-linux.sh amd64 /path/to/10-custom.tsv /path/to/cedict_1_0_ts_utf-8_mdbg.zip
+curl -G --data-urlencode "word=车站" http://127.0.0.1:8080/api/v1/lookup
 ```
 
-产物位于 `dist/offline-dictionary-linux-<arch>.tar.gz`。
+```powershell
+$word = [uri]::EscapeDataString('车站')
+(Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8080/api/v1/lookup?word=$word").Content
+```
 
-### 2. 部署为 `systemd` 服务
+两种方式都应得到以下响应。
+
+```json
+{"word":"车站","best":"station","translations":["station"]}
+```
+
+将 `word` 换成 `请稍等` 就能查询固定表达。按 `Ctrl+C` 停止服务。
+
+## HTTP API
+
+默认地址为 `http://127.0.0.1:8080`。以下示例沿用快速开始的词表，使用 Bash 和 curl。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` | `/api/v1/lookup` | 查询一个完整词头 |
+| `POST` | `/api/v1/lookup` | 新建词头或为已有词头补充释义 |
+| `GET` | `/healthz` | 查看服务状态和词库统计 |
+
+### 补充译法
 
 ```sh
-sudo mkdir -p /opt/offline-dictionary
-sudo tar -xzf offline-dictionary-linux-amd64.tar.gz --strip-components=1 -C /opt/offline-dictionary
-sudo chmod +x /opt/offline-dictionary/offline-dictionary
+curl -i http://127.0.0.1:8080/api/v1/lookup \
+  -H 'Content-Type: application/json' \
+  -d '{"word":"车站","translations":["railway station"]}'
+```
 
-sudo cp /opt/offline-dictionary/deploy/offline-dictionary.service /etc/systemd/system/
-# 按需编辑 /etc/systemd/system/offline-dictionary.service 调整环境变量
-sudo systemctl daemon-reload
-sudo systemctl enable --now offline-dictionary
+首次向示例中的“车站”添加这条释义会返回 `200 OK`。
 
-sudo systemctl status offline-dictionary
+```json
+{"word":"车站","best":"railway station","translations":["railway station","station"]}
+```
+
+- 请求体使用 UTF-8 JSON，大小上限为 16 KiB。可传单条 `translation` 或数组 `translations`。
+- 新词头返回 `201 Created`，已有词头返回 `200 OK`。新增释义排在原有释义之前，重复提交已有释义不会改变顺序。
+- 写入响应包含合并后的全部释义。配置了 `WRITE_TOKEN` 时，需携带 `Authorization: Bearer <token>` 或 `X-API-Token: <token>`。
+
+### 获取候选释义
+
+```sh
+curl -G http://127.0.0.1:8080/api/v1/lookup \
+  --data-urlencode 'word=车站' \
+  --data-urlencode 'limit=0'
+```
+
+`word` 必填。`limit` 默认值为 `1`，正整数表示最多返回多少条，`0` 返回当前保留的全部释义。`best` 始终取结果的第一条。对于多义词，调用方可根据上下文从 `translations` 中选择。
+
+### 健康检查
+
+```sh
 curl http://127.0.0.1:8080/healthz
 ```
 
----
+在全新示例中完成上述写入后，服务仍有两个可查询的词头，其中一个带有自定义释义。
 
-## 项目结构
-
-```text
-.
-├── cmd/
-│   └── offline-dictionary/
-│       └── main.go                   # CLI 入口（serve / build / compact / version）与服务装配
-├── internal/
-│   ├── dict/
-│   │   ├── index.go                  # 只读紧凑索引（arena + noscan TextSpan 池）与 Builder
-│   │   ├── rank.go                   # 离线去噪过滤、多源共识投票与内置高频英文词打分排序
-│   │   └── store.go                  # 双层存储、64 分片 COW 增量层、JSONL 持久化与压缩
-│   ├── codec/
-│   │   └── odict.go                  # 确定性 .odict / .odict.gz 二进制编解码与 CRC32 校验
-│   ├── loader/
-│   │   ├── cedict.go                 # CC-CEDICT 解析与流式加载
-│   │   ├── jsonl.go                  # 通用 JSONL 与 Kaikki.org En-Wiktionary 中文解析
-│   │   ├── delimited.go              # 自定义 TSV / CSV 解析
-│   │   └── loader.go                 # 多源探测、目录优先级扫描与合并调度
-│   └── server/
-│       ├── server.go                 # 路由注册与访问日志中间件
-│       └── handler.go                # HTTP 接口处理、写鉴权与零反射 JSON 编码
-├── deploy/
-│   └── offline-dictionary.service    # Linux systemd 托管服务配置模板
-├── scripts/
-│   ├── package-linux.ps1             # Windows 交叉编译与离线打包脚本
-│   └── package-linux.sh              # Linux / macOS 交叉编译与离线打包脚本
-├── Makefile                          # 常用构建、测试与基准命令
-├── go.mod
-├── LICENSE
-└── README.md
+```json
+{"status":"ok","entries":2,"headwords":2,"custom_words":1,"sources":1}
 ```
 
----
+`entries` 统计静态来源的有效记录，`headwords` 统计可查询的词头。一个简繁对照条目可以产生两个词头。
 
-## 许可与数据声明
+### 错误处理
 
-- 本项目源代码与文档采用 [MIT License](LICENSE)。
-- **CC-CEDICT** 由社区维护、MDBG 发布，单独采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 许可。
-- **Kaikki.org** 抽取自 English Wiktionary 的中文词库采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 与 GFDL 双重许可。
-- 随发布包分发上述第三方词库或其编译产物时，请保留相应的署名与 ShareAlike 许可声明。
+查词接口的错误响应包含 `error` 字段。未命中时还会返回 `hint`，提示如何补录。
+
+| HTTP 状态 | 常见原因 | 建议处理 |
+| --- | --- | --- |
+| `400` | 词头为空、`limit` 非法、JSON 无效或缺少有效释义 | 检查参数和请求体 |
+| `401` | 写令牌缺失或不匹配 | 检查认证请求头 |
+| `404` | 未收录完整词头 | 检查输入或补录该表达 |
+| `413` | 写入请求体过大 | 缩小单次提交内容 |
+| `500` | 增量记录写入失败 | 检查服务日志、目录权限和可用空间 |
+
+## 词库与索引
+
+### 输入格式
+
+| 格式 | 文件扩展名 | 读取方式 |
+| --- | --- | --- |
+| CSV / TSV | `.csv`、`.tsv` | 可选表头。无表头时第一列为词头，后续列为释义。单元格内可用竖线分隔多个译法 |
+| JSON Lines | `.jsonl`、`.ndjson` | 每行一个对象，支持自定义记录和 Kaikki / Wiktextract 中文词条 |
+| CC-CEDICT | `.u8`、`.cedict`、`.txt` | 根据记录建立简体和繁体索引，按 CC-CEDICT 语法解析文本 |
+| 预编译索引 | `.odict`、`.odict.gz` | 由 `build` 生成，读取时校验 CRC32 |
+
+以上格式可使用 gzip 压缩。`.zip` 内的受支持文件按名称排序读取，跳过嵌套 ZIP。文本文件请使用 UTF-8 编码。
+
+**简繁对照 CSV**
+
+```csv
+simplified,traditional,translations
+车站,車站,station|railway station
+数据库,數據庫,database
+```
+
+**自定义 JSONL**
+
+```jsonl
+{"word":"候车室","translations":["waiting room","waiting hall"]}
+{"word":"请在站台等我","translation":"Please wait for me on the platform."}
+```
+
+### 编译一次，多次启动
+
+小词表可以直接交给 `serve`。多份来源或较大词表适合先用 `build` 合并，部署时只加载一个预编译文件。以下命令在仓库根目录执行，先停止之前的示例进程。
+
+```sh
+./offline-dictionary build -in data/demo.csv -out data/demo.odict.gz
+./offline-dictionary serve -dict data/demo.odict.gz -custom-dict data/demo-changes.jsonl
+```
+
+- **多文件**　重复指定 `build -in` 或 `serve -dict`。也可用 `-in-dir` 或 `-dict-dir` 加载目录顶层的文件。显式路径在前，目录内文件按名称排序。建议将编译产物放在输入目录之外。
+- **排序**　静态释义综合来源类型、来源顺序、不同来源的共识和文本特征打分。文件顺序影响权重，不能保证第一份文件的译法总是排第一。
+- **数量限制**　`-max-meanings` 限制每个词头在去重和过滤后保留的释义数，默认 `20`，设为 `0` 可取消数量限制。单个预编译索引直接加载，调整上限需要从原始词表重建。查询时的 `limit=0` 无法恢复已经裁掉的释义。
+
+### 维护增量日志
+
+`POST` 只追加增量记录，静态索引保持只读。替换索引时保留原有日志路径，启动后就能重放新增的释义。
+
+长期写入后，可先停止所有写入该文件的服务并备份日志，再合并同一词头的多条记录。`compact` 会替换原文件，并跳过无法解析的记录。
+
+```sh
+./offline-dictionary compact -custom-dict data/demo-changes.jsonl
+```
+
+## 工作原理
+
+```mermaid
+flowchart TD
+    S["CSV / TSV / JSONL / CC-CEDICT"] --> B["合并、去重、排序"]
+    B -->|build| F[".odict 或 .odict.gz"]
+    B -->|直接加载文本| I["只读索引"]
+    F -->|单文件直载| I
+    Q["GET 查询"] --> D{"增量分片命中？"}
+    D -->|否| I
+    D -->|是| R["返回释义"]
+    I -->|命中| R
+    I -->|未命中| N["404"]
+    W["POST 新增"] -->|启用持久化| L["追加并同步 JSONL 日志"]
+    W -->|仅内存| U
+    L --> U["发布分片快照"]
+    U -.-> D
+```
+
+**构建阶段**　[加载器](internal/loader) 统一读取多种输入。[排序器](internal/dict/rank.go) 用位图统计前 64 个来源的投票，编号更大的来源按需分配集合。同一来源对同一核心含义只计一票。
+
+**索引布局**　[构建器](internal/dict/index.go) 将词头和释义按固定顺序写入连续字节区，用偏移量和长度定位文本。对于有别名关系且排序后释义完全一致的词头，并查集让整组词头共享同一区间，即使别名之间形成环也能定位到实际释义。
+
+**查询与更新**　[存储层](internal/dict/store.go) 先查增量快照，未命中再读静态索引。写入时只复制并替换 64 个分片中的目标分片。读请求无需等待写锁，写入成本与目标分片大小有关。此设计适合查询频繁、偶尔补词的场景。
+
+## 部署
+
+### 服务配置
+
+命令行参数优先于对应环境变量。路径相对于服务工作目录解析。
+
+| `serve` 参数 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `-addr` | `ADDR` | `127.0.0.1:8080` | HTTP 监听地址 |
+| `-dict` | `DICT_PATH` | 自动探测 | 静态文件，可重复指定或用逗号分隔 |
+| `-dict-dir` | `DICT_DIR` | 未指定 | 追加加载指定目录中的静态文件 |
+| `-custom-dict` | `CUSTOM_DICT_PATH` | `data/custom_entries.jsonl` | 增量日志，显式传入 `-custom-dict=""` 仅在内存中保存更新 |
+| `-max-meanings` | `MAX_MEANINGS` | `20` | 构建静态索引时的单词头释义上限 |
+| `-write-token` | `WRITE_TOKEN` | 空 | 为空时允许匿名写入 |
+| `-access-log` | `ACCESS_LOG` | `false` | 记录请求方法、路径、状态码和耗时 |
+
+未指定来源时，服务先扫描 `data/dicts.d/`。如果没有可用文件，就按以下顺序选择第一个存在的文件。所有路径均不可用时，服务会退出并报告错误。
+
+1. `data/dictionary.odict`
+2. `data/dictionary.odict.gz`
+3. `data/cedict_ts.u8`
+4. `data/cedict_1_0_ts_utf-8_mdbg.zip`
+
+### Linux 发布包
+
+在仓库根目录选择一种方式，将示例词表编译为索引并打包。构建脚本需要 Go 和 tar。
+
+```sh
+bash scripts/package-linux.sh amd64 data/demo.csv
+```
+
+```powershell
+.\scripts\package-linux.ps1 -Arch amd64 -DictFile .\data\demo.csv
+```
+
+产物位于 `dist/offline-dictionary-linux-amd64.tar.gz`。ARM64 设备可将 `amd64` 替换为 `arm64`。发布包默认包含编译后的静态索引，运行期间的增量日志应单独迁移和备份。
+
+[systemd 模板](deploy/offline-dictionary.service) 使用 `/opt/offline-dictionary` 作为工作目录。安装前检查可执行权限、索引路径和日志目录的写权限，建议指定独立的低权限服务账号。
+
+> [!WARNING]
+> 默认仅监听本机，写接口未开启鉴权。开放给其他设备前，请通过受保护的环境配置设置 `WRITE_TOKEN`，并在反向代理层配置 TLS 和访问控制。令牌只保护写入，查询和健康检查仍可直接访问。只需查词时，可在代理层禁止 `POST`。
+
+### 常见问题
+
+- **启动时找不到词库**　检查工作目录和 `-dict` 路径。快速开始的 `data/demo.csv` 需要显式指定。
+- **更新索引后仍显示旧译法**　检查增量日志中是否已有同名词头。可在另一个端口使用 `-custom-dict=""` 临时启动服务，单独核对静态索引。
+- **旧索引中的别名缺少释义**　请从原始词表重新构建。重新打包旧索引无法恢复其中已经丢失的内容。
+
+## 参与贡献
+
+欢迎通过 [Issues](https://github.com/LC-crypto-max/offline-dictionary/issues) 报告问题，或提交聚焦单一改动的 Pull Request。复现查词问题时，请提供最小示例词表、启动参数、请求、预期和实际响应。请移除令牌及私有数据。
+
+[命令行入口](cmd/offline-dictionary/main.go) 负责组装服务，[HTTP 层](internal/server) 处理请求，[编解码器](internal/codec/odict.go) 负责索引的读写与校验。提交前可在干净的工作区执行以下检查，并复跑上面的查询和写入示例。
+
+```sh
+go build ./...
+go vet ./...
+go test ./...
+```
+
+当前仓库忽略 `*_test.go`，全新克隆执行 `go test` 仅能检查各包能否编译。提交性能改进时，请注明 Go 版本、硬件、词表规模和测量范围，区分构建峰值、稳定运行时的内存占用和端到端 HTTP 延迟。
+
+## 许可
+
+源代码和文档采用 [MIT License](LICENSE)。
+
+第三方词库采用各自的许可。分发原始词表、预编译索引或包含数据的发布包前，请核对对应数据版本的许可与署名要求，并随包保留所需说明。
