@@ -1,105 +1,227 @@
-# offline-dictionary · 离线中译英词典服务（Production）
+# offline-dictionary
 
-基于 Go 标准库构建的高性能离线中译英查词 HTTP API。启动时一次性加载本地 CC-CEDICT 只读基线词库（支持 `.u8` 或 `.zip`）并压缩为紧凑内存索引，同时支持通过单一接口路径在线新增/追加自定义释义并持久化到本地增量文件。
+[![Go Version](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Dependencies](https://img.shields.io/badge/Dependencies-0%20(stdlib%20only)-2EA44F)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## 核心特性
+一个**零第三方依赖**、面向离线与内网部署的高性能**中译英查词 HTTP API 服务**。
 
-- **零第三方依赖**：纯 Go 标准库实现，支持 `CGO_ENABLED=0` 静态交叉编译。
-- **双格式基线 + 增量持久化**：
-  - CC-CEDICT（`.u8` / `.zip`）保持只读基线，升级词库不丢失自定义词条。
-  - 用户通过 `POST /api/v1/lookup` 新增的释义以 JSONL 格式追加写盘（`fsync`）至本地增量文件，重启自动重放恢复。
-- **高并发无锁查词与内存优化**：
-  - 基线索引采用单块字节 Arena + 扁平释义池 + 无指针偏移表（简繁释义一致时共享存储），大幅削减堆对象与 GC 压力。
-  - 增量层采用 `atomic.Pointer` 不可变快照，读路径 0 锁、0 合并、0 切片分配；写路径串行落盘后原子切换。
-  - 查词响应使用 `sync.Pool` + 零反射 RFC 8259 JSON 拼装与无 Map 参数提取，压低返回耗时。
-- **生产运维就绪**：`/healthz` 健康检查、可选写接口令牌鉴权（`WRITE_TOKEN`）、请求体大小限制、请求超时与 `SIGINT`/`SIGTERM` 优雅停机。
+使用纯 Go 标准库实现，支持将多个异构开源与自定义词库（CC-CEDICT、Kaikki.org En-Wiktionary 中文词库、TSV/CSV/JSONL）离线编译为紧凑二进制索引 `.odict(.gz)`，并在运行期提供无锁微秒级查词与增量词条持久化能力。
 
-## 快速运行
+---
 
-需要 Go 1.22 或更高版本。准备词库（从 [MDBG CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cedict) 下载）并放入 `data/` 目录，或通过 `-dict` / `DICT_PATH` 指定路径：
+## 核心亮点
 
-```sh
-# 使用默认路径（自动探测 data/cedict_ts.u8 或 data/cedict_1_0_ts_utf-8_mdbg.zip）
-go run .
+- **零外部依赖，单二进制交付**：`CGO_ENABLED=0` 静态交叉编译，单个可执行文件同时提供 `serve`（HTTP 服务）、`build`（多源词库离线编译器）与 `compact`（增量日志压缩）三个子命令。
+- **多词库优先级叠加**：支持通过 `-dict` 或 `-dict-dir`（如 `10-custom.tsv`、`50-cedict.zip`、`80-kaikki-zh.jsonl.gz`）按优先级合并多个本地词库，自动去重并限制单条最大释义数。
+- **离线预编译二进制格式（`.odict` / `.odict.gz`）**：内置确定性二进制编解码器与 IEEE CRC32 校验，线上启动跳过文本/JSON 解析与临时构建表，消除启动期峰值内存膨胀。
+- **低内存、低 GC 扫描与无锁读路径**：
+  - **基线层**：单块不可变字节 `arena` + 无指针 `[]TextSpan` 释义池（Go GC `noscan`）+ 繁简同义共享区间；HTTP 热路径通过 `VisitMeanings` 零反射直拼 JSON，**0 锁、0 切片分配**。
+  - **增量层**：64 分片 `atomic.Pointer` 不可变快照（分片 COW），启动批量重放复杂度为 $O(N)$，运行期写入先 `fsync` 落盘再仅替换命中的 `1/64` 分片。
+- **生产运维就绪**：提供 `/healthz` 健康检查、可选 `WRITE_TOKEN` 写鉴权、请求体上限与超时保护、`SIGINT`/`SIGTERM` 优雅停机及 `systemd` 服务模板。
 
-# 显式指定基线词库、增量文件与写接口令牌
-go run . -addr 127.0.0.1:8080 -dict data/cedict_1_0_ts_utf-8_mdbg.zip -custom-dict data/custom_entries.jsonl -write-token my-secret
+---
+
+## 架构概览
+
+```mermaid
+flowchart LR
+    subgraph Offline["离线构建阶段 (offline-dictionary build)"]
+        S1["自定义 TSV / CSV / JSONL"]
+        S2["CC-CEDICT (.u8 / .zip)"]
+        S3["Kaikki.org Wiktionary (.jsonl.gz)"]
+        S1 & S2 & S3 --> L["internal/loader<br/>多格式解析 + 优先级合并"]
+        L --> B["internal/dict.Builder<br/>去重 + 繁简共享区间压缩"]
+        B --> C["internal/codec<br/>序列化 + CRC32"]
+        C --> O[("dictionary.odict.gz")]
+    end
+
+    subgraph Runtime["运行期服务 (offline-dictionary serve)"]
+        O -->|"直载 BaseIndex (~14–74ms)"| BASE["只读基线层<br/>arena + noscan TextSpan 池"]
+        WAL[("custom_entries.jsonl")] -->|"O(N) 分片重放"| SHARDS["64 分片 COW 增量层<br/>atomic.Pointer 无锁读"]
+        HTTP["internal/server<br/>GET / POST /api/v1/lookup"] -->|"VisitMeanings (0 锁 / 0 分配)"| BASE
+        HTTP -->|"优先命中增量"| SHARDS
+        HTTP -->|"Write-Ahead fsync"| WAL
+    end
 ```
 
-### 配置项（命令行参数优先于环境变量）
+---
+
+## 性能基准
+
+测试环境：真实 CC-CEDICT（125,621 条词条 / 198,997 简繁词头 / 202,530 释义），`go test -bench=. -benchmem ./...`：
+
+| 指标 | 实测结果 |
+| --- | --- |
+| 文本解析加载耗时（`.u8`） | ~170–230 ms |
+| 预编译 `.odict` 直载耗时（11.16 MB） | **~17 ms**（分配 ~15.0 MB / 532 allocs，峰值 ≈ 常驻） |
+| 预编译 `.odict.gz` 直载耗时（5.80 MB） | **~75–110 ms** |
+| 常驻堆内存增量（`HeapAlloc`） | **~14.8 MB**（新增 `HeapObjects` ~500 个） |
+| 内存查词热路径（`VisitMeanings`） | **~14 ns/op，0 B/op，0 allocs/op** |
+| 完整 HTTP 查词（`GET /api/v1/lookup`） | **~2.0 μs/op** |
+| 10,000 条自定义增量启动重放 | **~8–11 ms**（$O(N)$ 分片批量发布） |
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- Go **1.22** 或更高版本（仅用于源码构建；运行静态二进制无任何外部依赖）。
+
+### 1. 构建与运行
+
+```sh
+# 编译本地可执行文件
+go build -o bin/offline-dictionary ./cmd/offline-dictionary
+
+# 查看版本
+./bin/offline-dictionary version
+
+# 默认启动（自动探测 data/dicts.d/ -> data/dictionary.odict(.gz) -> data/cedict_*）
+./bin/offline-dictionary
+
+# 指定预编译词库或叠加多个词库（按传入顺序决定优先级）
+./bin/offline-dictionary -addr 127.0.0.1:8080 -dict data/dictionary.odict.gz
+./bin/offline-dictionary -dict data/10-custom.tsv -dict data/50-cedict.zip -dict data/80-kaikki-zh.jsonl.gz
+
+# 使用目录模式（按文件名字典序自动叠加）
+./bin/offline-dictionary -dict-dir data/dicts.d
+```
+
+> Linux / macOS 亦可使用 `Makefile`：`make build`、`make test`、`make vet`、`make bench`。
+
+### 2. 离线编译多源词库（`build`）
+
+推荐在开发机或 CI 阶段将多源词库编译合并为单一 `.odict.gz`（或 `.odict`），再随发布包分发：
+
+```sh
+# 按优先级依次合并多个源文件
+./bin/offline-dictionary build \
+  -in data/sources/10-my-terms.tsv \
+  -in data/sources/50-cedict_1_0_ts_utf-8_mdbg.zip \
+  -in data/sources/80-kaikki.org-dictionary-Chinese.jsonl.gz \
+  -max-meanings 20 \
+  -out data/dictionary.odict.gz
+
+# 或直接编译整个目录（按文件名排序）
+./bin/offline-dictionary build -in-dir data/sources -out data/dictionary.odict.gz
+```
+
+### 3. 压缩运行期增量文件（`compact`）
+
+长期通过 `POST /api/v1/lookup` 追加释义后，可离线对 `custom_entries.jsonl` 去重压缩（原子替换）：
+
+```sh
+./bin/offline-dictionary compact -custom-dict data/custom_entries.jsonl
+```
+
+---
+
+## 词库扩充与格式说明
+
+所有静态词库格式均支持 `.gz` 透明解压，`.zip` 压缩包支持自动扫描内部受支持文件：
+
+| 格式 | 扩展名 | 说明与推荐来源 |
+| --- | --- | --- |
+| 预编译二进制 | `.odict` / `.odict.gz` | 由 `build` 命令生成，启动最快、峰值内存最低 |
+| CC-CEDICT | `.u8` / `.cedict` / `.zip` | [MDBG CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cedict)（通用精校基线，自动双索引简繁） |
+| Kaikki.org Wiktionary | `.jsonl` / `.jsonl.gz` | [Kaikki.org Chinese](https://kaikki.org/dictionary/Chinese/)（数十万现代词/短语/专名，自动过滤非中文与重定向噪音并抽取简繁变体，建议经 `build` 裁剪编译） |
+| 自定义 JSONL | `.jsonl` / `.jsonl.gz` | `{"word":"微服务","translations":["microservice"]}`，可选 `simplified`/`traditional` 字段 |
+| 自定义 TSV / CSV | `.tsv(.gz)` / `.csv(.gz)` | 支持 UTF-8 BOM、`#` 注释与可选表头（`word`/`simplified`/`traditional` + `translations`）；无表头时第 1 列为词头、第 2..N 列为释义，单列内可用 `\|` 分隔多释义 |
+
+TSV 示例：
+
+```tsv
+# 无表头自定义词库
+大模型	large language model|LLM
+向量库	vector database	embedding store
+```
+
+CSV 示例（带简繁表头）：
+
+```csv
+traditional,simplified,translations
+邊緣計算,边缘计算,edge computing
+雲原生,云原生,"cloud-native|cloud native"
+```
+
+---
+
+## 配置项参考
+
+命令行参数优先于同名环境变量：
 
 | 命令行参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `-addr` | `ADDR` | `127.0.0.1:8080` | HTTP 监听地址（内网开放可设为 `:8080`） |
-| `-dict` | `DICT_PATH` | 自动探测 `data/cedict_ts.u8` 或 `data/cedict_1_0_ts_utf-8_mdbg.zip` | 本地只读 CC-CEDICT 文件路径（支持 `.u8` / `.zip`） |
-| `-custom-dict` | `CUSTOM_DICT_PATH` | `data/custom_entries.jsonl` | 用户新增释义的本地增量持久化 JSONL 文件路径 |
-| `-write-token` | `WRITE_TOKEN` | 空（免鉴权） | 可选写接口令牌；配置后 `POST /api/v1/lookup` 需携带 `X-API-Token` 或 `Authorization: Bearer <token>` |
-| `-access-log` | `ACCESS_LOG` | `false` | 是否记录每条请求访问日志（错误与写入日志始终输出） |
+| `-dict` | `DICT_PATH` | 自动探测 | 静态词库路径，支持重复传参或逗号分隔 |
+| `-dict-dir` | `DICT_DIR` | 自动探测 `data/dicts.d` | 静态词库目录，按文件名字典序叠加加载 |
+| `-custom-dict` | `CUSTOM_DICT_PATH` | `data/custom_entries.jsonl` | 运行期新增释义的本地增量 JSONL 路径 |
+| `-max-meanings` | `MAX_MEANINGS` | `20` | 多词库合并时单条词头最大释义数（`0` 为不限制） |
+| `-write-token` | `WRITE_TOKEN` | 空（免鉴权） | 可选写接口令牌；配置后 `POST` 需带 `X-API-Token` 或 `Authorization: Bearer <token>` |
+| `-access-log` | `ACCESS_LOG` | `false` | 是否记录每条 HTTP 访问日志（错误与写入日志始终输出） |
 
-## 接口说明
+---
 
-### 1. 查词 `GET /api/v1/lookup`
+## HTTP API 参考
+
+### `GET /api/v1/lookup` — 查词
 
 ```sh
 curl -i -G --data-urlencode "word=苹果" http://127.0.0.1:8080/api/v1/lookup
 ```
 
-| 场景 | HTTP 状态码 | JSON 响应示例 |
+| 状态码 | 场景 | 响应示例 |
 | --- | --- | --- |
-| 命中（简体/繁体/用户新增词，自动去首尾空白） | `200` | `{"word":"苹果","translations":["Apple (American tech company)","apple","CL:個|个[ge4],顆|颗[ke1]"]}` |
-| 缺少 `word` 或全为空白 | `400` | `{"error":"word is empty"}` |
-| 词库未收录（附带新增提交引导） | `404` | `{"error":"word not found","hint":"可通过 POST /api/v1/lookup 提交 {\"word\":\"...\",\"translations\":[\"...\"]} 新增释义"}` |
+| `200` | 命中（简/繁/自定义词，自动去首尾空白） | `{"word":"苹果","translations":["Apple (American tech company)","apple","CL:個\|个[ge4],顆\|颗[ke1]"]}` |
+| `400` | 缺少 `word` 或全空白 | `{"error":"word is empty"}` |
+| `404` | 未收录（附新增提交引导） | `{"error":"word not found","hint":"可通过 POST /api/v1/lookup 提交 {\"word\":\"...\",\"translations\":[\"...\"]} 新增释义"}` |
 
-### 2. 新增 / 追加释义 `POST /api/v1/lookup`
+### `POST /api/v1/lookup` — 新增 / 追加释义
 
-支持单条（`translation`）或多条（`translations`），自动去空白、去重并持久化到本地增量文件：
+支持单条（`translation`）或多条（`translations`），自动去空白、去重并 `fsync` 落盘：
 
 ```sh
-# 新增或追加释义（如配置了 WRITE_TOKEN，请附加 -H "X-API-Token: <token>"）
 curl -i -X POST http://127.0.0.1:8080/api/v1/lookup \
   -H "Content-Type: application/json" \
   -d '{"word":"苹果","translations":["Apple tech giant"]}'
 ```
 
-| 场景 | HTTP 状态码 | 说明 |
-| --- | --- | --- |
-| 新增全新词条 | `201` | 返回 `{"word":"...","translations":[...]}` |
-| 给已有词追加释义（或重复提交幂等返回） | `200` | 返回合并去重后的最新 `{word, translations}` |
-| JSON 非法 / 缺少 `word` / 缺少有效释义 | `400` | 返回 `{"error":"..."}` |
-| 已配置 `WRITE_TOKEN` 但令牌缺失或错误 | `401` | 返回 `{"error":"unauthorized"}` |
-| 请求体超过 16 KB | `413` | 返回 `{"error":"request body too large"}` |
+- `201 Created`：新增全新词条，返回 `{"word":"...","translations":[...]}`。
+- `200 OK`：给已有词追加释义或幂等重复提交，返回合并去重后的最新列表。
+- `400` / `401` / `413`：参数或 JSON 非法 / 写令牌缺失或错误 / 请求体超过 `16 KB`。
 
-### 3. 健康检查 `GET /healthz`
-
-```sh
-curl -i http://127.0.0.1:8080/healthz
-```
-
-返回 `200`：
+### `GET /healthz` — 健康检查
 
 ```json
-{"status":"ok","entries":125621,"headwords":198997,"custom_words":0}
+{"status":"ok","entries":125621,"headwords":198997,"custom_words":0,"sources":1}
 ```
 
-## Linux 离线打包与 systemd 部署
+---
 
-### 1. 生成发布包
+## Linux 离线打包与生产部署
 
-**在 Windows 开发机上交叉编译并打包：**
+### 1. 生成离线发布包
+
+打包脚本会自动交叉编译 Linux 静态二进制，并默认将输入词库离线编译为 `data/dictionary.odict.gz`（传 `-NoCompile` 或 `COMPILE_ODICT=0` 可保留原始词库文件）：
 
 ```powershell
+# Windows 开发机：单基线打包
 .\scripts\package-linux.ps1 -Arch amd64 -DictFile ..\offline-dictionary\data\cedict_1_0_ts_utf-8_mdbg.zip
-```
 
-**在 Linux / macOS 上打包：**
+# Windows 开发机：多源合并编译打包
+.\scripts\package-linux.ps1 -Arch amd64 -DictFiles .\10-custom.tsv,..\offline-dictionary\data\cedict_1_0_ts_utf-8_mdbg.zip,.\80-kaikki-zh.jsonl.gz
+```
 
 ```sh
-./scripts/package-linux.sh amd64 /path/to/cedict_1_0_ts_utf-8_mdbg.zip
+# Linux / macOS 开发机
+./scripts/package-linux.sh amd64 /path/to/10-custom.tsv /path/to/cedict_1_0_ts_utf-8_mdbg.zip
 ```
 
-产物位于 `dist/offline-dictionary-linux-amd64.tar.gz`。
+产物位于 `dist/offline-dictionary-linux-<arch>.tar.gz`。
 
-### 2. 在目标离线 Linux 服务器上部署
+### 2. 部署为 `systemd` 服务
 
 ```sh
 sudo mkdir -p /opt/offline-dictionary
@@ -107,7 +229,7 @@ sudo tar -xzf offline-dictionary-linux-amd64.tar.gz --strip-components=1 -C /opt
 sudo chmod +x /opt/offline-dictionary/offline-dictionary
 
 sudo cp /opt/offline-dictionary/deploy/offline-dictionary.service /etc/systemd/system/
-# 按需修改服务文件中的 ADDR、DICT_PATH、CUSTOM_DICT_PATH、WRITE_TOKEN
+# 按需编辑 /etc/systemd/system/offline-dictionary.service 调整环境变量
 sudo systemctl daemon-reload
 sudo systemctl enable --now offline-dictionary
 
@@ -115,18 +237,45 @@ sudo systemctl status offline-dictionary
 curl http://127.0.0.1:8080/healthz
 ```
 
+---
+
 ## 项目结构
 
-| 路径 | 用途 |
-| --- | --- |
-| `main.go` | 配置解析、基线与增量词库加载、路由装配与优雅停机 |
-| `cedict.go` | CC-CEDICT 单行解析与 `.u8`/`.zip` 流式加载 |
-| `dictionary.go` | 紧凑只读基线索引、无锁增量快照与 JSONL 持久化 |
-| `lookup.go` | `GET`/`POST /api/v1/lookup`、`/healthz`、可选令牌鉴权与零反射 JSON 响应 |
-| `deploy/offline-dictionary.service` | Linux `systemd` 托管服务模板 |
-| `scripts/package-linux.ps1` / `.sh` | Linux 静态交叉编译与离线发布打包脚本 |
+```text
+.
+├── cmd/
+│   └── offline-dictionary/
+│       └── main.go                   # CLI 入口（serve / build / compact / version）与服务装配
+├── internal/
+│   ├── dict/
+│   │   ├── index.go                  # 只读紧凑索引（arena + noscan TextSpan 池）与 Builder
+│   │   └── store.go                  # 双层存储、64 分片 COW 增量层、JSONL 持久化与压缩
+│   ├── codec/
+│   │   └── odict.go                  # 确定性 .odict / .odict.gz 二进制编解码与 CRC32 校验
+│   ├── loader/
+│   │   ├── cedict.go                 # CC-CEDICT 解析与流式加载
+│   │   ├── jsonl.go                  # 通用 JSONL 与 Kaikki.org En-Wiktionary 中文解析
+│   │   ├── delimited.go              # 自定义 TSV / CSV 解析
+│   │   └── loader.go                 # 多源探测、目录优先级扫描与合并调度
+│   └── server/
+│       ├── server.go                 # 路由注册与访问日志中间件
+│       └── handler.go                # HTTP 接口处理、写鉴权与零反射 JSON 编码
+├── deploy/
+│   └── offline-dictionary.service    # Linux systemd 托管服务配置模板
+├── scripts/
+│   ├── package-linux.ps1             # Windows 交叉编译与离线打包脚本
+│   └── package-linux.sh              # Linux / macOS 交叉编译与离线打包脚本
+├── Makefile                          # 常用构建、测试与基准命令
+├── go.mod
+├── LICENSE
+└── README.md
+```
 
-## 许可说明
+---
 
-- 本项目代码与文档采用 [MIT 许可证](LICENSE)。
-- CC-CEDICT 词库由社区维护、MDBG 发布，单独采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 许可；随发布包分发词库时请保留文件头中的署名与许可声明。
+## 许可与数据声明
+
+- 本项目源代码与文档采用 [MIT License](LICENSE)。
+- **CC-CEDICT** 由社区维护、MDBG 发布，单独采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 许可。
+- **Kaikki.org** 抽取自 English Wiktionary 的中文词库采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 与 GFDL 双重许可。
+- 随发布包分发上述第三方词库或其编译产物时，请保留相应的署名与 ShareAlike 许可声明。

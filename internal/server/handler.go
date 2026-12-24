@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"crypto/subtle"
@@ -11,7 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
+
+	"github.com/LC-crypto-max/offline-dictionary/internal/dict"
 )
 
 const (
@@ -30,32 +31,37 @@ var (
 	respPersistErr   = []byte("{\"error\":\"failed to persist translation\"}\n")
 )
 
+// ErrorResponse 表示统一错误 JSON 响应体。
 type ErrorResponse struct {
 	Error string `json:"error"`
 	Hint  string `json:"hint,omitempty"`
 }
 
+// LookupResponse 表示查词与写入接口的统一成功响应体。
 type LookupResponse struct {
 	Word         string   `json:"word"`
 	Translations []string `json:"translations"`
 }
 
+// AddTranslationRequest 表示 POST /api/v1/lookup 请求体。
 type AddTranslationRequest struct {
 	Word         string   `json:"word"`
 	Translation  string   `json:"translation"`
 	Translations []string `json:"translations"`
 }
 
+// HealthResponse 表示 GET /healthz 响应体。
 type HealthResponse struct {
 	Status      string `json:"status"`
 	Entries     int    `json:"entries"`
 	Headwords   int    `json:"headwords"`
 	CustomWords int    `json:"custom_words"`
+	Sources     int    `json:"sources,omitempty"`
 }
 
 type lookupHandler struct {
-	dict       *dict
-	stats      loadStats
+	store      *dict.Store
+	stats      dict.Stats
 	writeToken string
 }
 
@@ -73,13 +79,38 @@ func (h *lookupHandler) lookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, ok := h.dict.find(word)
-	if !ok {
+	bufPtr := jsonBufPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+
+	buf = append(buf, `{"word":`...)
+	buf = appendJSONString(buf, word)
+	buf = append(buf, `,"translations":[`...)
+
+	count := 0
+	found := h.store.VisitMeanings(word, func(tr string) {
+		if count > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONString(buf, tr)
+		count++
+	})
+
+	if !found {
+		if cap(buf) <= maxPooledBufCap {
+			*bufPtr = buf[:0]
+			jsonBufPool.Put(bufPtr)
+		}
 		writeRawJSON(w, http.StatusNotFound, respWordNotFound)
 		return
 	}
 
-	writeLookupResponse(w, http.StatusOK, word, res)
+	buf = append(buf, "]}\n"...)
+	writeRawJSON(w, http.StatusOK, buf)
+
+	if cap(buf) <= maxPooledBufCap {
+		*bufPtr = buf[:0]
+		jsonBufPool.Put(bufPtr)
+	}
 }
 
 func (h *lookupHandler) addTranslation(w http.ResponseWriter, r *http.Request) {
@@ -117,13 +148,13 @@ func (h *lookupHandler) addTranslation(w http.ResponseWriter, r *http.Request) {
 	}
 	candidates = append(candidates, req.Translations...)
 
-	cleaned := cleanMeanings(candidates)
+	cleaned := dict.CleanMeanings(candidates)
 	if len(cleaned) == 0 {
 		writeRawJSON(w, http.StatusBadRequest, respTransEmpty)
 		return
 	}
 
-	merged, created, addedCount, err := h.dict.addCustomTranslation(word, cleaned)
+	merged, created, addedCount, err := h.store.AddCustomTranslation(word, cleaned)
 	if err != nil {
 		log.Printf("写入自定义释义失败: word=%q err=%v", word, err)
 		writeRawJSON(w, http.StatusInternalServerError, respPersistErr)
@@ -157,12 +188,13 @@ func (h *lookupHandler) healthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, HealthResponse{
 		Status:      "ok",
 		Entries:     h.stats.LinesParsed,
-		Headwords:   h.dict.size(),
-		CustomWords: h.dict.customCount(),
+		Headwords:   h.store.Size(),
+		CustomWords: h.store.CustomCount(),
+		Sources:     h.stats.SourcesLoaded,
 	})
 }
 
-// extractWordParam 直接从 RawQuery 中提取第一个 word 参数值，避免为每次查询分配 url.Values map。
+// extractWordParam 直接从 RawQuery 提取第一个 word 参数值，避免为每次查询分配 url.Values map。
 func extractWordParam(rawQuery string) string {
 	for rawQuery != "" {
 		var part string
@@ -205,7 +237,6 @@ func extractWordParam(rawQuery string) string {
 	return ""
 }
 
-// writeLookupResponse 使用 sync.Pool 复用缓冲并零反射拼装 RFC 8259 兼容 JSON，降低热路径延迟与堆分配。
 func writeLookupResponse(w http.ResponseWriter, status int, word string, translations []string) {
 	bufPtr := jsonBufPool.Get().(*[]byte)
 	buf := (*bufPtr)[:0]
@@ -285,26 +316,4 @@ func appendJSONString(dst []byte, s string) []byte {
 		dst = append(dst, s[start:]...)
 	}
 	return append(dst, '"')
-}
-
-type statusRecorder struct {
-	http.ResponseWriter
-	status int
-}
-
-func (sr *statusRecorder) WriteHeader(code int) {
-	sr.status = code
-	sr.ResponseWriter.WriteHeader(code)
-}
-
-func loggingMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		rec := &statusRecorder{
-			ResponseWriter: w,
-			status:         http.StatusOK,
-		}
-		next.ServeHTTP(rec, r)
-		log.Printf("%s %s %d %s", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Microsecond))
-	})
 }

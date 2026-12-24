@@ -7,8 +7,14 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/offline-dictionary
 Environment=ADDR=127.0.0.1:8080
-Environment=DICT_PATH=/opt/offline-dictionary/data/cedict_1_0_ts_utf-8_mdbg.zip
+# 默认自动探测顺序：data/dicts.d/ -> data/dictionary.odict(.gz) -> data/cedict_ts.u8 / .zip
+# 若使用预编译单文件（启动最快、内存峰值最低），可直接保留此配置：
+Environment=DICT_PATH=/opt/offline-dictionary/data/dictionary.odict.gz
+# 如需改为目录多词库优先级挂载（如 10-custom.tsv + 50-dictionary.odict.gz + 80-kaikki-zh.jsonl.gz），
+# 可注释上面的 DICT_PATH 并取消下面注释：
+# Environment=DICT_DIR=/opt/offline-dictionary/data/dicts.d
 Environment=CUSTOM_DICT_PATH=/opt/offline-dictionary/data/custom_entries.jsonl
+Environment=MAX_MEANINGS=20
 Environment=ACCESS_LOG=false
 # 如需限制 POST /api/v1/lookup 写权限，取消下面注释并替换为强口令
 # Environment=WRITE_TOKEN=replace-with-strong-token

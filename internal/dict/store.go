@@ -1,0 +1,519 @@
+package dict
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+const (
+	// overlayShardCount 为自定义增量层的分片数（2 的幂），用于消除整表拷贝写放大。
+	overlayShardCount = 64
+	overlayShardMask  = overlayShardCount - 1
+)
+
+// customRecord 表示持久化到 JSONL 增量文件的单条新增记录。
+type customRecord struct {
+	Word         string   `json:"word"`
+	Translations []string `json:"translations"`
+}
+
+type overlayShardData struct {
+	entries map[string][]string
+}
+
+type overlayShard struct {
+	mu    sync.Mutex
+	state atomic.Pointer[overlayShardData]
+}
+
+// shardIndex 使用内联 FNV-1a 64-bit 哈希定位自定义分片（零分配）。
+func shardIndex(word string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(word); i++ {
+		h ^= uint64(word[i])
+		h *= prime64
+	}
+	return h & overlayShardMask
+}
+
+// Store 是生产环境使用的双层内存词典存储：
+//   - base：启动时构建或从 .odict 直接装载的不可变紧凑索引（读路径 0 锁、0 分配）
+//   - shards：64 分片 atomic.Pointer 不可变增量快照（读路径 0 锁；写入仅拷贝命中的 1/64 分片）
+type Store struct {
+	base         *BaseIndex
+	shards       [overlayShardCount]overlayShard
+	newHeadwords atomic.Int64 // 仅存在于增量层（不在基线中）的新词头数
+	customWords  atomic.Int64 // 增量层覆盖/新增的词头总数
+	writeMu      sync.Mutex
+	customPath   string
+}
+
+// NewStoreFromBase 使用指定的只读基线索引与自定义增量文件路径创建词典存储。
+func NewStoreFromBase(base *BaseIndex, customPath string) *Store {
+	if base == nil {
+		base = NewBaseIndex("", nil, nil)
+	}
+	return &Store{
+		base:       base,
+		customPath: strings.TrimSpace(customPath),
+	}
+}
+
+// NewStore 创建一个空的双层词典存储（常用于内存测试与样例构造）。
+func NewStore() *Store {
+	return NewStoreFromBase(nil, "")
+}
+
+// Base 返回底层只读基线索引。
+func (s *Store) Base() *BaseIndex {
+	return s.base
+}
+
+// SetCustomPath 设置运行期自定义增量 JSONL 落盘路径。
+func (s *Store) SetCustomPath(path string) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.customPath = strings.TrimSpace(path)
+}
+
+// Add 在内存中新增或追加释义（主要供单元测试使用，不写盘）。
+func (s *Store) Add(word string, newMeanings ...string) {
+	word = strings.TrimSpace(word)
+	if word == "" {
+		return
+	}
+	cleaned := CleanMeanings(newMeanings)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.applyOverlaySingleLocked(word, cleaned, true)
+}
+
+// Find 只读查询词头释义。
+func (s *Store) Find(word string) ([]string, bool) {
+	if s.customWords.Load() > 0 {
+		if st := s.shards[shardIndex(word)].state.Load(); st != nil {
+			if res, ok := st.entries[word]; ok {
+				return res, true
+			}
+		}
+	}
+	return s.base.Find(word)
+}
+
+// VisitMeanings 以无锁、零分配方式遍历词头释义，专供 HTTP 查词热路径使用。
+func (s *Store) VisitMeanings(word string, fn func(string)) bool {
+	if s.customWords.Load() > 0 {
+		if st := s.shards[shardIndex(word)].state.Load(); st != nil {
+			if res, ok := st.entries[word]; ok {
+				for _, m := range res {
+					fn(m)
+				}
+				return true
+			}
+		}
+	}
+	return s.base.Visit(word, fn)
+}
+
+// Size 返回基线与增量层合并后的唯一词头总数。
+func (s *Store) Size() int {
+	return s.base.Size() + int(s.newHeadwords.Load())
+}
+
+// CustomCount 返回用户增量层已收录或更新的词头数量。
+func (s *Store) CustomCount() int {
+	return int(s.customWords.Load())
+}
+
+// AddCustomTranslation 持久化新增/追加用户释义并原子更新目标分片只读快照。
+// 返回：更新后的完整释义列表、是否为全新词头、本次实际新增释义条数、错误。
+func (s *Store) AddCustomTranslation(word string, newMeanings []string) ([]string, bool, int, error) {
+	word = strings.TrimSpace(word)
+	if word == "" {
+		return nil, false, 0, errors.New("word is empty")
+	}
+	cleaned := CleanMeanings(newMeanings)
+	if len(cleaned) == 0 {
+		return nil, false, 0, errors.New("translations is empty")
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	existing, existed := s.findLocked(word)
+	toAdd := make([]string, 0, len(cleaned))
+	for _, m := range cleaned {
+		if !slices.Contains(existing, m) {
+			toAdd = append(toAdd, m)
+		}
+	}
+
+	// 幂等处理：提交的释义已全部存在时直接返回，无需重复写盘。
+	if existed && len(toAdd) == 0 {
+		return existing, false, 0, nil
+	}
+
+	// Write-Ahead：先追加写入本地 JSONL 并刷盘，确保落盘成功后再更新内存快照。
+	if s.customPath != "" {
+		if err := appendCustomRecord(s.customPath, customRecord{
+			Word:         word,
+			Translations: toAdd,
+		}); err != nil {
+			return nil, false, 0, err
+		}
+	}
+
+	merged := s.applyOverlaySingleLocked(word, toAdd, false)
+	return merged, !existed, len(toAdd), nil
+}
+
+// LoadCustomFile 在服务启动时以 O(N) 复杂度批量重放已有的 JSONL 增量文件到分片快照。
+// 若文件不存在则返回 (0, nil)，在首次写入时再按需创建。
+func (s *Store) LoadCustomFile(path string) (int, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return 0, nil
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.customPath = path
+
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("打开自定义词库文件 %q 失败: %w", path, err)
+	}
+	defer f.Close()
+
+	return s.loadCustomReaderLocked(f)
+}
+
+// LoadCustomReader 从任意 io.Reader 批量重放 JSONL 自定义增量记录。
+func (s *Store) LoadCustomReader(r io.Reader) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.loadCustomReaderLocked(r)
+}
+
+func (s *Store) loadCustomReaderLocked(r io.Reader) (int, error) {
+	var staged [overlayShardCount]map[string][]string
+	var touched [overlayShardCount]bool
+
+	reader := bufio.NewReaderSize(r, 64*1024)
+	records := 0
+	lineNum := 0
+
+	for {
+		rawLine, err := reader.ReadBytes('\n')
+		if len(rawLine) > 0 {
+			lineNum++
+			line := strings.TrimSpace(strings.TrimPrefix(string(rawLine), "\uFEFF"))
+			if line != "" {
+				var rec customRecord
+				if uErr := json.Unmarshal([]byte(line), &rec); uErr != nil {
+					log.Printf("警告: 自定义词库第 %d 行 JSON 格式异常已跳过: %v", lineNum, uErr)
+				} else {
+					word := strings.TrimSpace(rec.Word)
+					cleaned := CleanMeanings(rec.Translations)
+					if word != "" && len(cleaned) > 0 {
+						idx := shardIndex(word)
+						m := staged[idx]
+						if m == nil {
+							oldSt := s.shards[idx].state.Load()
+							initCap := 16
+							if oldSt != nil {
+								initCap = len(oldSt.entries) + 16
+							}
+							m = make(map[string][]string, initCap)
+							if oldSt != nil {
+								for k, v := range oldSt.entries {
+									m[k] = v
+								}
+							}
+							staged[idx] = m
+							touched[idx] = true
+						}
+
+						existing, ok := m[word]
+						if !ok {
+							if baseList, inBase := s.base.Find(word); inBase {
+								existing = make([]string, len(baseList), len(baseList)+len(cleaned))
+								copy(existing, baseList)
+							} else {
+								existing = make([]string, 0, len(cleaned))
+							}
+						}
+						for _, tr := range cleaned {
+							if !slices.Contains(existing, tr) {
+								existing = append(existing, tr)
+							}
+						}
+						m[word] = existing
+						records++
+					}
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return records, fmt.Errorf("读取自定义词库失败: %w", err)
+		}
+	}
+
+	var deltaCustom int64
+	var deltaNew int64
+	for i := 0; i < overlayShardCount; i++ {
+		if !touched[i] {
+			continue
+		}
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		oldSt := sh.state.Load()
+		m := staged[i]
+		for k, v := range m {
+			if len(v) == 0 {
+				m[k] = emptyStrings
+			} else {
+				m[k] = v[:len(v):len(v)]
+			}
+			var wasInShard bool
+			if oldSt != nil {
+				_, wasInShard = oldSt.entries[k]
+			}
+			if !wasInShard {
+				deltaCustom++
+				if !s.base.Has(k) {
+					deltaNew++
+				}
+			}
+		}
+		sh.state.Store(&overlayShardData{entries: m})
+		sh.mu.Unlock()
+	}
+
+	if deltaCustom != 0 {
+		s.customWords.Add(deltaCustom)
+	}
+	if deltaNew != 0 {
+		s.newHeadwords.Add(deltaNew)
+	}
+	return records, nil
+}
+
+func (s *Store) findLocked(word string) ([]string, bool) {
+	if st := s.shards[shardIndex(word)].state.Load(); st != nil {
+		if res, ok := st.entries[word]; ok {
+			return res, true
+		}
+	}
+	return s.base.Find(word)
+}
+
+func (s *Store) applyOverlaySingleLocked(word string, newMeanings []string, allowEmptyNewWord bool) []string {
+	idx := shardIndex(word)
+	sh := &s.shards[idx]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	oldSt := sh.state.Load()
+	var existing []string
+	var inShard bool
+	var existed bool
+	if oldSt != nil {
+		existing, inShard = oldSt.entries[word]
+		existed = inShard
+	}
+	if !inShard {
+		existing, existed = s.base.Find(word)
+	}
+
+	merged := make([]string, len(existing), len(existing)+len(newMeanings))
+	copy(merged, existing)
+	for _, m := range newMeanings {
+		if !slices.Contains(merged, m) {
+			merged = append(merged, m)
+		}
+	}
+	if !existed && len(merged) == 0 && !allowEmptyNewWord {
+		return emptyStrings
+	}
+	if len(merged) == 0 {
+		merged = emptyStrings
+	} else {
+		merged = merged[:len(merged):len(merged)]
+	}
+
+	oldSize := 0
+	if oldSt != nil {
+		oldSize = len(oldSt.entries)
+	}
+	nextEntries := make(map[string][]string, oldSize+1)
+	if oldSt != nil {
+		for k, v := range oldSt.entries {
+			nextEntries[k] = v
+		}
+	}
+	nextEntries[word] = merged
+
+	sh.state.Store(&overlayShardData{entries: nextEntries})
+
+	if !inShard {
+		s.customWords.Add(1)
+		if !s.base.Has(word) {
+			s.newHeadwords.Add(1)
+		}
+	}
+	return merged
+}
+
+func appendCustomRecord(path string, rec customRecord) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("创建自定义词库目录 %q 失败: %w", dir, err)
+		}
+	}
+
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("序列化自定义词条失败: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return fmt.Errorf("打开自定义词库文件 %q 写入失败: %w", path, err)
+	}
+
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("写入自定义词库文件 %q 失败: %w", path, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("刷盘自定义词库文件 %q 失败: %w", path, err)
+	}
+	return f.Close()
+}
+
+// CompactCustomFile 对本地 JSONL 增量文件执行去重合并并原子替换。
+func CompactCustomFile(path string) (beforeRecords int, afterRecords int, err error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return 0, 0, errors.New("custom dict path is empty")
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, fmt.Errorf("打开自定义词库文件 %q 失败: %w", path, err)
+	}
+
+	order := make([]string, 0, 256)
+	merged := make(map[string][]string, 256)
+	reader := bufio.NewReaderSize(f, 64*1024)
+	lineNum := 0
+
+	for {
+		rawLine, rErr := reader.ReadBytes('\n')
+		if len(rawLine) > 0 {
+			lineNum++
+			line := strings.TrimSpace(strings.TrimPrefix(string(rawLine), "\uFEFF"))
+			if line != "" {
+				var rec customRecord
+				if uErr := json.Unmarshal([]byte(line), &rec); uErr != nil {
+					log.Printf("警告: 压缩时跳过第 %d 行非法 JSON: %v", lineNum, uErr)
+				} else {
+					word := strings.TrimSpace(rec.Word)
+					cleaned := CleanMeanings(rec.Translations)
+					if word != "" && len(cleaned) > 0 {
+						beforeRecords++
+						list, ok := merged[word]
+						if !ok {
+							order = append(order, word)
+						}
+						for _, m := range cleaned {
+							if !slices.Contains(list, m) {
+								list = append(list, m)
+							}
+						}
+						merged[word] = list
+					}
+				}
+			}
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+			_ = f.Close()
+			return beforeRecords, 0, fmt.Errorf("读取自定义词库失败: %w", rErr)
+		}
+	}
+	if err := f.Close(); err != nil {
+		return beforeRecords, 0, err
+	}
+
+	tmpPath := path + ".compact.tmp"
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return beforeRecords, 0, fmt.Errorf("创建临时文件 %q 失败: %w", tmpPath, err)
+	}
+	bw := bufio.NewWriterSize(out, 64*1024)
+	for _, word := range order {
+		payload, mErr := json.Marshal(customRecord{
+			Word:         word,
+			Translations: merged[word],
+		})
+		if mErr != nil {
+			_ = out.Close()
+			_ = os.Remove(tmpPath)
+			return beforeRecords, 0, mErr
+		}
+		payload = append(payload, '\n')
+		if _, wErr := bw.Write(payload); wErr != nil {
+			_ = out.Close()
+			_ = os.Remove(tmpPath)
+			return beforeRecords, 0, wErr
+		}
+		afterRecords++
+	}
+	if err := bw.Flush(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+		return beforeRecords, 0, err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+		return beforeRecords, 0, err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return beforeRecords, 0, err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return beforeRecords, 0, fmt.Errorf("替换自定义词库文件 %q 失败: %w", path, err)
+	}
+	return beforeRecords, afterRecords, nil
+}
