@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"io"
+	"strings"
 )
 
 // errNotImplemented 用于标记尚未实现的占位函数，实现完成后可移除。
@@ -25,15 +26,58 @@ type cedictEntry struct {
 //   - (zero, false, err)  ：格式异常的坏行（由上层决定记录跳过还是中止加载）
 func parseCEDICTLine(line string) (cedictEntry, bool, error) {
 	// TODO(阶段⑤-1): 清理行首尾空白（注意 Windows CRLF 的 '\r'），空行与 '#' 注释行返回 (zero, false, nil)。
-
+	//清理首尾的空白
+	line = strings.TrimSpace(line)
+	//判断空行，或者是否会以"#"开头
+	if line == "" || strings.HasPrefix(line, "#") {
+		return cedictEntry{}, false, nil
+	}
 	// TODO(阶段⑤-2): 拆出词头部分（繁体、简体）、方括号中的拼音 [..] 和斜杠包裹的释义 /.../。
+	//查找'[' 和 ']' 的位置
+	openIdx := strings.IndexByte(line, '[')
+	closeIdx := strings.IndexByte(line, ']')
 
+	headpart := line[:openIdx]
+	//使用fileds进行空格拆分
+	head := strings.Fields(headpart)
+	//检查头部字符的长度
+	if len(head) != 2 {
+		return cedictEntry{}, false, errors.New("invalid headword")
+	}
+	//fileds后可以进行切片分配
+	traditional, simplified := head[0], head[1]
+	//openIdx + 1 可以排除'['
+	pinyin := strings.TrimSpace(line[openIdx+1 : closeIdx])
+	//切分后续的失忆部分
+	meaningspart := strings.TrimSpace(line[closeIdx+1:])
 	// TODO(阶段⑤-3): 按 '/' 切分英文释义，清洗每条释义首尾空白并过滤空段；若无有效释义则返回格式错误。
+	//检测释义部分的"/"是否符合要求
+	if len(meaningspart) < 1 || !strings.HasPrefix(meaningspart, "/") || !strings.HasSuffix(meaningspart, "/") {
+		return cedictEntry{}, false, errors.New("invalid meanings")
+	}
+	//取出内部的真实释义部分
+	inner := meaningspart[1 : len(meaningspart)-1]
+	//使用"/"切分
+	raw := strings.Split(inner, "/")
+	//定义一个变量，需要累加
+	var meanings []string
 
+	for _, m := range raw {
+		clanned := strings.TrimSpace(m)
+
+		if clanned != "" {
+			meanings = append(meanings, clanned)
+		}
+	}
 	// TODO(阶段⑤-4): 返回组装好的 cedictEntry, true, nil。
-	
-	_ = line
-	return cedictEntry{}, false, errNotImplemented
+	result := cedictEntry{
+		Traditional: traditional,
+		Simplified:  simplified,
+		Pinyin:      pinyin,
+		Meanings:    meanings,
+	}
+
+	return result, true, nil
 }
 
 // loadCEDICT 从任意 io.Reader 流式读取词库并构建内存词典 *dict。
