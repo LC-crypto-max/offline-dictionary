@@ -185,7 +185,7 @@ func ResolveSources(explicitPaths []string, dictDir string) ([]string, error) {
 }
 
 // LoadSources 加载一个或多个本地静态词库，并构建生产只读词典存储。
-// 快速路径：当仅加载单个 .odict/.odict.gz 文件时，直接反序列化为 BaseIndex，跳过 Builder 零额外峰值内存。
+// 仅加载单个 .odict/.odict.gz 文件时直接反序列化，省去 Builder 的临时数据。
 func LoadSources(paths []string, opts Options) (*dict.Store, dict.Stats, error) {
 	if len(paths) == 0 {
 		return nil, dict.Stats{}, errors.New("未提供任何词库源文件")

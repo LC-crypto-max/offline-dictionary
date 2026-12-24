@@ -1,6 +1,7 @@
 package dict
 
 import (
+	"math/bits"
 	"slices"
 	"strings"
 	"unicode"
@@ -30,12 +31,40 @@ func sourceBaseBonus(kind SourceKind) int {
 	}
 }
 
+// sourceSet 在前 64 个来源上只用位图，编号更大的来源按需记录。
+// 同一来源的多个同义表达在合并时只算一票。
+type sourceSet struct {
+	mask  uint64
+	extra map[int]struct{}
+}
+
+func (s *sourceSet) add(id int) {
+	if id < 64 {
+		s.mask |= uint64(1) << id
+		return
+	}
+	if s.extra == nil {
+		s.extra = make(map[int]struct{})
+	}
+	s.extra[id] = struct{}{}
+}
+
+func (s *sourceSet) merge(other sourceSet) {
+	s.mask |= other.mask
+	for id := range other.extra {
+		s.add(id)
+	}
+}
+
+func (s sourceSet) count() int {
+	return bits.OnesCount64(s.mask) + len(s.extra)
+}
+
 type meaningCandidate struct {
 	text         string
 	exactKey     string
 	coreKey      string
-	sourceMask   uint64
-	voteCount    int
+	sources      sourceSet
 	bestSrcBonus int
 	firstOrder   int
 	isMetadata   bool
@@ -137,6 +166,9 @@ func normalizeCoreKey(s string) string {
 }
 
 func stripParentheticals(s string) string {
+	if !strings.ContainsAny(s, "()[]") {
+		return s
+	}
 	var sb strings.Builder
 	sb.Grow(len(s))
 	depthParen := 0
@@ -206,19 +238,13 @@ func hasStylisticTag(lower string) bool {
 }
 
 // scoreCandidate 综合多词库共识、来源权威、去噪/专名降权、简洁度与内置高频英文词规则打分。
-func scoreCandidate(c *meaningCandidate, coreVotes map[string]int) int {
+func scoreCandidate(c *meaningCandidate, votes int) int {
 	text := c.text
 	lower := strings.ToLower(text)
 
 	score := c.bestSrcBonus
 
 	// 1. 多词库共识分：越多独立词库共同收录，越可能是公认核心释义。
-	votes := c.voteCount
-	if c.coreKey != "" {
-		if cv := coreVotes[c.coreKey]; cv > votes {
-			votes = cv
-		}
-	}
 	if votes > 1 {
 		score += (votes - 1) * 30
 	}
@@ -322,6 +348,9 @@ func rankAndFilterCandidates(cands []*meaningCandidate, maxMeanings int) []strin
 	if len(cands) == 0 {
 		return nil
 	}
+	if len(cands) == 1 {
+		return []string{cands[0].text}
+	}
 
 	// 若存在至少一条非元数据释义，直接过滤掉 CL: / variant of / see also 等词典噪音。
 	hasReal := false
@@ -332,36 +361,34 @@ func rankAndFilterCandidates(cands []*meaningCandidate, maxMeanings int) []strin
 		}
 	}
 
-	filtered := make([]*meaningCandidate, 0, len(cands))
+	// 只聚合保留的候选，不修改原始投票，允许重复 Compact。
+	coreSources := make(map[string]sourceSet, len(cands))
 	for _, c := range cands {
-		if hasReal && c.isMetadata {
+		if c.coreKey == "" || (hasReal && c.isMetadata) {
 			continue
 		}
-		filtered = append(filtered, c)
-	}
-
-	// 聚合跨词库核心概念投票（按不同 sourceMask 去重计数）。
-	coreMask := make(map[string]uint64, len(filtered))
-	for _, c := range filtered {
-		if c.coreKey != "" {
-			coreMask[c.coreKey] |= c.sourceMask
-		}
-	}
-	coreVotes := make(map[string]int, len(coreMask))
-	for k, mask := range coreMask {
-		coreVotes[k] = popcount64(mask)
+		group := coreSources[c.coreKey]
+		group.merge(c.sources)
+		coreSources[c.coreKey] = group
 	}
 
 	type scored struct {
 		cand  *meaningCandidate
 		score int
 	}
-	items := make([]scored, len(filtered))
-	for i, c := range filtered {
-		items[i] = scored{
-			cand:  c,
-			score: scoreCandidate(c, coreVotes),
+	items := make([]scored, 0, len(cands))
+	for _, c := range cands {
+		if hasReal && c.isMetadata {
+			continue
 		}
+		votes := c.sources.count()
+		if c.coreKey != "" {
+			votes = coreSources[c.coreKey].count()
+		}
+		items = append(items, scored{
+			cand:  c,
+			score: scoreCandidate(c, votes),
+		})
 	}
 
 	slices.SortStableFunc(items, func(a, b scored) int {
@@ -391,17 +418,8 @@ func rankAndFilterCandidates(cands []*meaningCandidate, maxMeanings int) []strin
 	return out
 }
 
-func popcount64(x uint64) int {
-	c := 0
-	for x != 0 {
-		x &= x - 1
-		c++
-	}
-	return c
-}
-
 // commonEnglishWords 内置高频常用英文核心词表（tier=1 核心极高频，tier=2 常见高频），
-// 仅在离线编译/加载阶段参与打分排序，零外部依赖、零运行期内存占用。
+// 仅在离线编译/加载阶段参与打分排序。
 var commonEnglishWords = map[string]uint8{
 	// Tier 1: 最常用日常名词、动词、形容词、副词
 	"time": 1, "year": 1, "people": 1, "person": 1, "way": 1, "day": 1, "man": 1, "woman": 1,

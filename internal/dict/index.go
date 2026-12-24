@@ -154,6 +154,7 @@ func (bi *BaseIndex) MeaningCount() int {
 type Builder struct {
 	entries       map[string][]*meaningCandidate
 	tradToSimp    map[string]string
+	aliasCapacity int
 	maxMeanings   int
 	curSourceIdx  int
 	curSourceKind SourceKind
@@ -170,7 +171,7 @@ func NewBuilder(estimatedHeadwords, maxMeanings int) *Builder {
 	}
 	return &Builder{
 		entries:       make(map[string][]*meaningCandidate, estimatedHeadwords),
-		tradToSimp:    make(map[string]string, estimatedHeadwords/2),
+		aliasCapacity: estimatedHeadwords / 2,
 		maxMeanings:   maxMeanings,
 		curSourceIdx:  0,
 		curSourceKind: SourceDefault,
@@ -194,7 +195,6 @@ func (b *Builder) Add(word string, newMeanings ...string) {
 	}
 
 	cands := b.entries[word]
-	srcBit := uint64(1) << (uint(b.curSourceIdx) & 63)
 	// 同类别来源中，排在前面的文件获得轻微顺序加权
 	orderBonus := 0
 	if b.curSourceIdx < 8 {
@@ -216,10 +216,7 @@ func (b *Builder) Add(word string, newMeanings ...string) {
 			}
 		}
 		if existing != nil {
-			if existing.sourceMask&srcBit == 0 {
-				existing.sourceMask |= srcBit
-				existing.voteCount++
-			}
+			existing.sources.add(b.curSourceIdx)
 			if srcBonus > existing.bestSrcBonus {
 				existing.bestSrcBonus = srcBonus
 				existing.text = m
@@ -228,18 +225,20 @@ func (b *Builder) Add(word string, newMeanings ...string) {
 		}
 
 		b.nextOrder++
-		cands = append(cands, &meaningCandidate{
+		candidate := &meaningCandidate{
 			text:         m,
 			exactKey:     exact,
 			coreKey:      normalizeCoreKey(m),
-			sourceMask:   srcBit,
-			voteCount:    1,
 			bestSrcBonus: srcBonus,
 			firstOrder:   b.nextOrder,
 			isMetadata:   isNoiseMetadata(m),
-		})
+		}
+		candidate.sources.add(b.curSourceIdx)
+		cands = append(cands, candidate)
 	}
-	b.entries[word] = cands
+	if len(cands) > 0 {
+		b.entries[word] = cands
+	}
 }
 
 // RecordAliasHint 记录繁简/异体共享提示，使 Compact 在释义一致时复用同一 MeaningSpan。
@@ -247,6 +246,10 @@ func (b *Builder) RecordAliasHint(alias, canonical string) {
 	alias = strings.TrimSpace(alias)
 	canonical = strings.TrimSpace(canonical)
 	if alias != "" && canonical != "" && alias != canonical {
+		// 单语或简繁同形的输入无需预分配整张别名表。
+		if b.tradToSimp == nil {
+			b.tradToSimp = make(map[string]string, b.aliasCapacity)
+		}
 		if _, exists := b.tradToSimp[alias]; !exists {
 			b.tradToSimp[alias] = canonical
 		}
@@ -260,10 +263,10 @@ func (b *Builder) AddFromBase(bi *BaseIndex) int {
 	}
 	firstBySpan := make(map[MeaningSpan]string, len(bi.entries)/2)
 	addedEntries := 0
-	for word, span := range bi.entries {
+	// 固定共享区间的首个代表词，防止多源合并受 map 遍历顺序影响。
+	for _, word := range sortedWords(bi.entries) {
+		span := bi.entries[word]
 		if span.Length == 0 {
-			b.Add(word)
-			addedEntries++
 			continue
 		}
 		end := span.Offset + span.Length
@@ -283,94 +286,100 @@ func (b *Builder) AddFromBase(bi *BaseIndex) int {
 	return addedEntries
 }
 
-// Compact 对每个词头的候选释义执行去噪过滤与离线打分排序，随后打包成紧凑只读的 BaseIndex。
-func (b *Builder) Compact() (*BaseIndex, error) {
-	ranked := make(map[string][]string, len(b.entries))
-	for word, cands := range b.entries {
-		ranked[word] = rankAndFilterCandidates(cands, b.maxMeanings)
+func sortedWords[V any](entries map[string]V) []string {
+	words := make([]string, 0, len(entries))
+	for word := range entries {
+		words = append(words, word)
 	}
+	slices.Sort(words)
+	return words
+}
 
-	sharedAlias := make(map[string]string, len(b.tradToSimp))
-	for alias, canonical := range b.tradToSimp {
-		aliasList, okA := ranked[alias]
-		canonList, okC := ranked[canonical]
-		if okA && okC && slices.Equal(aliasList, canonList) {
-			sharedAlias[alias] = canonical
+// aliasRoots 只合并排序后逐项相同的别名，按字典序最小的词头代表整组。
+// 用并查集处理链和环，保证每个别名都直接指向实际写入的区间。
+func (b *Builder) aliasRoots(words []string, ranked [][]string) []int {
+	parent := make([]int, len(words))
+	for i := range parent {
+		parent[i] = i
+	}
+	root := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
 		}
+		return i
 	}
+	for i, word := range words {
+		target, ok := b.tradToSimp[word]
+		if !ok {
+			continue
+		}
+		j, found := slices.BinarySearch(words, target)
+		if !found || !slices.Equal(ranked[i], ranked[j]) {
+			continue
+		}
+		left, right := root(i), root(j)
+		parent[max(left, right)] = min(left, right)
+	}
+	for i := range parent {
+		parent[i] = root(i)
+	}
+	return parent
+}
 
-	var totalBytes uint64
-	var totalMeanings uint64
-	for word, list := range ranked {
+// Compact 按固定词序分配偏移。临时表按相同下标对齐，避免构建多份词头 map。
+func (b *Builder) Compact() (*BaseIndex, error) {
+	words := sortedWords(b.entries)
+	ranked := make([][]string, len(words))
+	for i, word := range words {
+		ranked[i] = rankAndFilterCandidates(b.entries[word], b.maxMeanings)
+	}
+	roots := b.aliasRoots(words, ranked)
+	var totalBytes, totalMeanings uint64
+	for i, word := range words {
 		totalBytes += uint64(len(word))
-		if _, isShared := sharedAlias[word]; !isShared {
-			totalMeanings += uint64(len(list))
-			for _, m := range list {
+		if roots[i] == i {
+			totalMeanings += uint64(len(ranked[i]))
+			for _, m := range ranked[i] {
 				totalBytes += uint64(len(m))
 			}
 		}
 	}
-	if totalBytes > math.MaxUint32 {
-		return nil, fmt.Errorf("词库文本总量过大（%d 字节），超出 4GB 索引上限", totalBytes)
+	if totalBytes > math.MaxUint32 || totalBytes > math.MaxInt {
+		return nil, fmt.Errorf("词库文本总量过大（%d 字节），超出索引上限", totalBytes)
 	}
-	if totalMeanings > math.MaxUint32 {
+	if totalMeanings > math.MaxUint32 || totalMeanings > math.MaxInt {
 		return nil, fmt.Errorf("释义总数过大（%d 条），超出索引上限", totalMeanings)
 	}
 
+	// 词头连续存放在前，稍后只需按词长累加就能还原每个键。
 	buf := make([]byte, 0, int(totalBytes))
-	appendText := func(s string) TextSpan {
-		start := uint32(len(buf))
-		buf = append(buf, s...)
-		return TextSpan{Offset: start, Length: uint32(len(s))}
+	for _, word := range words {
+		buf = append(buf, word...)
 	}
-
-	type rawKeySpan struct {
-		key  TextSpan
-		span MeaningSpan
-	}
-
 	meaningSpans := make([]TextSpan, 0, int(totalMeanings))
-	primarySpans := make(map[string]MeaningSpan, len(ranked)-len(sharedAlias))
-	keyRecords := make([]rawKeySpan, 0, len(ranked))
-
-	for word, list := range ranked {
-		if _, isShared := sharedAlias[word]; isShared {
+	spans := make([]MeaningSpan, len(words))
+	for i, list := range ranked {
+		if roots[i] != i {
 			continue
 		}
-		ks := appendText(word)
-		offset := uint32(len(meaningSpans))
+		spans[i] = MeaningSpan{Offset: uint32(len(meaningSpans)), Length: uint32(len(list))}
 		for _, m := range list {
-			meaningSpans = append(meaningSpans, appendText(m))
+			meaningSpans = append(meaningSpans, TextSpan{Offset: uint32(len(buf)), Length: uint32(len(m))})
+			buf = append(buf, m...)
 		}
-		sp := MeaningSpan{Offset: offset, Length: uint32(len(list))}
-		primarySpans[word] = sp
-		keyRecords = append(keyRecords, rawKeySpan{key: ks, span: sp})
 	}
 
-	for alias, canonical := range sharedAlias {
-		ks := appendText(alias)
-		keyRecords = append(keyRecords, rawKeySpan{
-			key:  ks,
-			span: primarySpans[canonical],
-		})
+	// 冻结后不再写入 buf，词头和释义共享同一块只读字节池。
+	arena := unsafe.String(unsafe.SliceData(buf), len(buf))
+	entries := make(map[string]MeaningSpan, len(words))
+	offset := 0
+	for i, word := range words {
+		end := offset + len(word)
+		entries[arena[offset:end]] = spans[roots[i]]
+		offset = end
 	}
-
-	var arena string
-	if len(buf) > 0 {
-		arena = unsafe.String(unsafe.SliceData(buf), len(buf))
-	}
-
-	entries := make(map[string]MeaningSpan, len(keyRecords))
-	for _, rec := range keyRecords {
-		key := arena[rec.key.Offset : rec.key.Offset+rec.key.Length]
-		entries[key] = rec.span
-	}
-
-	return &BaseIndex{
-		arena:        arena,
-		meaningSpans: meaningSpans,
-		entries:      entries,
-	}, nil
+	return NewBaseIndex(arena, meaningSpans, entries), nil
 }
 
 // CleanMeanings 去除释义切片中的首尾空白、空项与重复项，保持原有顺序。

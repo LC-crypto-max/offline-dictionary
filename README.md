@@ -14,11 +14,11 @@
 
 - **零外部依赖，单二进制交付**：`CGO_ENABLED=0` 静态交叉编译，单个可执行文件同时提供 `serve`（HTTP 服务）、`build`（多源词库离线编译器）与 `compact`（增量日志压缩）三个子命令。
 - **多词库优先级叠加**：支持通过 `-dict` 或 `-dict-dir`（如 `10-custom.tsv`、`50-cedict.zip`、`80-kaikki-zh.jsonl.gz`）按优先级合并多个本地词库，自动去重并限制单条最大释义数。
-- **离线预编译二进制格式（`.odict` / `.odict.gz`）**：内置确定性二进制编解码器与 IEEE CRC32 校验，线上启动跳过文本/JSON 解析与临时构建表，消除启动期峰值内存膨胀。
+- **离线预编译**（`.odict` / `.odict.gz`）按固定词序打包并校验 CRC32。只加载一个预编译文件时可跳过临时构建表。多个静态来源需要重新合并、排序和打包。
 - **离线相关性打分与去噪排序**：在 `build`/加载阶段自动过滤 `CL:` 量词（含内联 `(CL:...)`）、`variant of`、`see also` 等词典噪音，结合**多词库共识投票 + 来源权威权重 + 简洁度/专名降权 + 内置高频英文词加权**综合打分排序；查词默认只返回最可能的 1 条（`limit=1`）并直出 `best` 字段，运行期零额外打分开销。
 - **低内存、低 GC 扫描与无锁读路径**：
-  - **基线层**：单块不可变字节 `arena` + 无指针 `[]TextSpan` 释义池（Go GC `noscan`）+ 繁简同义共享区间；HTTP 热路径通过 `VisitMeanings` 零反射直拼 JSON，**0 锁、0 切片分配**。
-  - **增量层**：64 分片 `atomic.Pointer` 不可变快照（分片 COW），启动批量重放复杂度为 $O(N)$，运行期写入先 `fsync` 落盘再仅替换命中的 `1/64` 分片。
+  - **基线层**将词头和释义放进连续的 `arena`，用无指针的 `[]TextSpan` 记录区间。别名链或环中只有排序后释义逐项一致的词头才共享区间。GET 通过 `VisitMeaningsLimit` 直接遍历所需释义，避免创建完整结果切片。
+  - **增量层**使用 64 个分片和 `atomic.Pointer` 快照。写入串行处理，配置持久化时先同步日志，再复制并替换目标分片。复制量取决于分片内的实际词头数。
 - **生产运维就绪**：提供 `/healthz` 健康检查、可选 `WRITE_TOKEN` 写鉴权、请求体上限与超时保护、`SIGINT`/`SIGTERM` 优雅停机及 `systemd` 服务模板。
 
 ---
@@ -38,9 +38,9 @@ flowchart LR
     end
 
     subgraph Runtime["运行期服务 (offline-dictionary serve)"]
-        O -->|"直载 BaseIndex (~14–74ms)"| BASE["只读基线层<br/>arena + noscan TextSpan 池"]
+        O -->|"单文件直载 BaseIndex"| BASE["只读基线层<br/>arena + noscan TextSpan 池"]
         WAL[("custom_entries.jsonl")] -->|"O(N) 分片重放"| SHARDS["64 分片 COW 增量层<br/>atomic.Pointer 无锁读"]
-        HTTP["internal/server<br/>GET / POST /api/v1/lookup"] -->|"VisitMeanings (0 锁 / 0 分配)"| BASE
+        HTTP["internal/server<br/>GET / POST /api/v1/lookup"] -->|"增量未命中时查询基线"| BASE
         HTTP -->|"优先命中增量"| SHARDS
         HTTP -->|"Write-Ahead fsync"| WAL
     end
@@ -48,13 +48,15 @@ flowchart LR
 
 ---
 
+多源投票按来源编号去重。前 64 个来源用位图计数，后续来源按需分配独立集合。来源顺序影响权重，比较构建结果时应固定输入顺序、编译选项和工具链。旧索引若已丢失别名释义，需要从原始输入重新构建才能恢复。
+
 ## 性能基准
 
-测试环境：真实 CC-CEDICT（125,621 条词条 / 198,997 简繁词头 / 202,530 释义），`go test -bench=. -benchmem ./...`：
+以下为历史测量数据（CC-CEDICT，125,621 条词条 / 198,997 简繁词头 / 202,530 释义）。内存遍历、HTTP 请求和启动加载的测量范围不同。评估新版本时应分别比较累计分配量、加载峰值和 GC 后存活堆，并保持输入与环境相同。
 
 | 指标 | 实测结果 |
 | --- | --- |
-| 预编译 `.odict` 直载耗时（10.96 MB） | **~13 ms**（分配 ~14.8 MB / 532 allocs，峰值 ≈ 常驻） |
+| 预编译 `.odict` 直载耗时（10.96 MB） | **~13 ms**（分配 ~14.8 MB / 532 allocs） |
 | 预编译 `.odict.gz` 直载耗时（5.70 MB） | **~72 ms** |
 | 常驻堆内存增量（`HeapAlloc`） | **~14.5 MB**（新增 `HeapObjects` ~500 个） |
 | 内存查词热路径（`VisitMeanings`） | **~13.8 ns/op，0 B/op，0 allocs/op** |
@@ -124,7 +126,7 @@ go build -o bin/offline-dictionary ./cmd/offline-dictionary
 
 | 格式 | 扩展名 | 说明与推荐来源 |
 | --- | --- | --- |
-| 预编译二进制 | `.odict` / `.odict.gz` | 由 `build` 命令生成，启动最快、峰值内存最低 |
+| 预编译二进制 | `.odict` / `.odict.gz` | 由 `build` 命令生成，单文件直载省去重新构建索引的开销 |
 | CC-CEDICT | `.u8` / `.cedict` / `.zip` | [MDBG CC-CEDICT](https://www.mdbg.net/chinese/dictionary?page=cedict)（通用精校基线，自动双索引简繁） |
 | Kaikki.org Wiktionary | `.jsonl` / `.jsonl.gz` | [Kaikki.org Chinese](https://kaikki.org/dictionary/Chinese/)（数十万现代词/短语/专名，自动过滤非中文与重定向噪音并抽取简繁变体，建议经 `build` 裁剪编译） |
 | 自定义 JSONL | `.jsonl` / `.jsonl.gz` | `{"word":"微服务","translations":["microservice"]}`，可选 `simplified`/`traditional` 字段 |
