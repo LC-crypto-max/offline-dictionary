@@ -90,7 +90,7 @@ func (s *Store) SetCustomPath(path string) {
 	s.customPath = strings.TrimSpace(path)
 }
 
-// Add 在内存中新增或追加释义（主要供单元测试使用，不写盘）。
+// Add 在内存中新增或追加释义（主要供单元测试使用，不写盘，保持调用顺序）。
 func (s *Store) Add(word string, newMeanings ...string) {
 	word = strings.TrimSpace(word)
 	if word == "" {
@@ -100,10 +100,10 @@ func (s *Store) Add(word string, newMeanings ...string) {
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	s.applyOverlaySingleLocked(word, cleaned, true)
+	s.applyOverlaySingleLocked(word, cleaned, true, false)
 }
 
-// Find 只读查询词头释义。
+// Find 只读查询词头全部释义（已按相关性降序排列）。
 func (s *Store) Find(word string) ([]string, bool) {
 	if s.customWords.Load() > 0 {
 		if st := s.shards[shardIndex(word)].state.Load(); st != nil {
@@ -115,19 +115,28 @@ func (s *Store) Find(word string) ([]string, bool) {
 	return s.base.Find(word)
 }
 
-// VisitMeanings 以无锁、零分配方式遍历词头释义，专供 HTTP 查词热路径使用。
+// VisitMeanings 以无锁、零分配方式遍历词头全部释义。
 func (s *Store) VisitMeanings(word string, fn func(string)) bool {
+	return s.VisitMeaningsLimit(word, 0, fn)
+}
+
+// VisitMeaningsLimit 以无锁、零分配方式按相关性顺序遍历词头前 limit 条释义（limit <= 0 表示全部）。
+func (s *Store) VisitMeaningsLimit(word string, limit int, fn func(string)) bool {
 	if s.customWords.Load() > 0 {
 		if st := s.shards[shardIndex(word)].state.Load(); st != nil {
 			if res, ok := st.entries[word]; ok {
-				for _, m := range res {
-					fn(m)
+				n := len(res)
+				if limit > 0 && n > limit {
+					n = limit
+				}
+				for i := 0; i < n; i++ {
+					fn(res[i])
 				}
 				return true
 			}
 		}
 	}
-	return s.base.Visit(word, fn)
+	return s.base.VisitLimit(word, limit, fn)
 }
 
 // Size 返回基线与增量层合并后的唯一词头总数。
@@ -140,8 +149,8 @@ func (s *Store) CustomCount() int {
 	return int(s.customWords.Load())
 }
 
-// AddCustomTranslation 持久化新增/追加用户释义并原子更新目标分片只读快照。
-// 返回：更新后的完整释义列表、是否为全新词头、本次实际新增释义条数、错误。
+// AddCustomTranslation 持久化新增/置顶用户自定义释义并原子更新目标分片只读快照。
+// 用户手动提交的新释义会优先置顶（成为最新 best 释义），避免被原有词库条目淹没。
 func (s *Store) AddCustomTranslation(word string, newMeanings []string) ([]string, bool, int, error) {
 	word = strings.TrimSpace(word)
 	if word == "" {
@@ -163,7 +172,7 @@ func (s *Store) AddCustomTranslation(word string, newMeanings []string) ([]strin
 		}
 	}
 
-	// 幂等处理：提交的释义已全部存在时直接返回，无需重复写盘。
+	// 幂等处理：提交的释义已全部存在时直接返回当前列表，无需重复写盘。
 	if existed && len(toAdd) == 0 {
 		return existing, false, 0, nil
 	}
@@ -178,12 +187,12 @@ func (s *Store) AddCustomTranslation(word string, newMeanings []string) ([]strin
 		}
 	}
 
-	merged := s.applyOverlaySingleLocked(word, toAdd, false)
+	// 用户运行期新增的释义置顶，优先作为 best 返回。
+	merged := s.applyOverlaySingleLocked(word, toAdd, false, true)
 	return merged, !existed, len(toAdd), nil
 }
 
 // LoadCustomFile 在服务启动时以 O(N) 复杂度批量重放已有的 JSONL 增量文件到分片快照。
-// 若文件不存在则返回 (0, nil)，在首次写入时再按需创建。
 func (s *Store) LoadCustomFile(path string) (int, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -255,18 +264,10 @@ func (s *Store) loadCustomReaderLocked(r io.Reader) (int, error) {
 						existing, ok := m[word]
 						if !ok {
 							if baseList, inBase := s.base.Find(word); inBase {
-								existing = make([]string, len(baseList), len(baseList)+len(cleaned))
-								copy(existing, baseList)
-							} else {
-								existing = make([]string, 0, len(cleaned))
+								existing = baseList
 							}
 						}
-						for _, tr := range cleaned {
-							if !slices.Contains(existing, tr) {
-								existing = append(existing, tr)
-							}
-						}
-						m[word] = existing
+						m[word] = prependUnique(cleaned, existing)
 						records++
 					}
 				}
@@ -320,6 +321,21 @@ func (s *Store) loadCustomReaderLocked(r io.Reader) (int, error) {
 	return records, nil
 }
 
+func prependUnique(front, back []string) []string {
+	merged := make([]string, 0, len(front)+len(back))
+	for _, m := range front {
+		if !slices.Contains(merged, m) {
+			merged = append(merged, m)
+		}
+	}
+	for _, m := range back {
+		if !slices.Contains(merged, m) {
+			merged = append(merged, m)
+		}
+	}
+	return merged
+}
+
 func (s *Store) findLocked(word string) ([]string, bool) {
 	if st := s.shards[shardIndex(word)].state.Load(); st != nil {
 		if res, ok := st.entries[word]; ok {
@@ -329,7 +345,7 @@ func (s *Store) findLocked(word string) ([]string, bool) {
 	return s.base.Find(word)
 }
 
-func (s *Store) applyOverlaySingleLocked(word string, newMeanings []string, allowEmptyNewWord bool) []string {
+func (s *Store) applyOverlaySingleLocked(word string, newMeanings []string, allowEmptyNewWord bool, prepend bool) []string {
 	idx := shardIndex(word)
 	sh := &s.shards[idx]
 	sh.mu.Lock()
@@ -347,12 +363,11 @@ func (s *Store) applyOverlaySingleLocked(word string, newMeanings []string, allo
 		existing, existed = s.base.Find(word)
 	}
 
-	merged := make([]string, len(existing), len(existing)+len(newMeanings))
-	copy(merged, existing)
-	for _, m := range newMeanings {
-		if !slices.Contains(merged, m) {
-			merged = append(merged, m)
-		}
+	var merged []string
+	if prepend {
+		merged = prependUnique(newMeanings, existing)
+	} else {
+		merged = prependUnique(existing, newMeanings)
 	}
 	if !existed && len(merged) == 0 && !allowEmptyNewWord {
 		return emptyStrings
@@ -416,7 +431,7 @@ func appendCustomRecord(path string, rec customRecord) error {
 	return f.Close()
 }
 
-// CompactCustomFile 对本地 JSONL 增量文件执行去重合并并原子替换。
+// CompactCustomFile 对本地 JSONL 增量文件执行去重合并并原子替换（保持最新提交释义在前的优先级）。
 func CompactCustomFile(path string) (beforeRecords int, afterRecords int, err error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -451,12 +466,7 @@ func CompactCustomFile(path string) (beforeRecords int, afterRecords int, err er
 						if !ok {
 							order = append(order, word)
 						}
-						for _, m := range cleaned {
-							if !slices.Contains(list, m) {
-								list = append(list, m)
-							}
-						}
-						merged[word] = list
+						merged[word] = prependUnique(cleaned, list)
 					}
 				}
 			}

@@ -16,13 +16,15 @@ import (
 )
 
 const (
-	contentTypeJSON = "application/json; charset=utf-8"
-	maxAddBodyBytes = 16 * 1024 // 单次新增释义请求体上限 16 KB
-	maxPooledBufCap = 64 * 1024
+	contentTypeJSON    = "application/json; charset=utf-8"
+	defaultLookupLimit = 1         // GET /api/v1/lookup 默认只返回最可能的 1 条释义
+	maxAddBodyBytes    = 16 * 1024 // 单次新增释义请求体上限 16 KB
+	maxPooledBufCap    = 64 * 1024
 )
 
 var (
 	respWordEmpty    = []byte("{\"error\":\"word is empty\"}\n")
+	respInvalidLimit = []byte("{\"error\":\"invalid limit, expected non-negative integer\"}\n")
 	respWordNotFound = []byte("{\"error\":\"word not found\",\"hint\":\"可通过 POST /api/v1/lookup 提交 {\\\"word\\\":\\\"...\\\",\\\"translations\\\":[\\\"...\\\"]} 新增释义\"}\n")
 	respUnauthorized = []byte("{\"error\":\"unauthorized\"}\n")
 	respInvalidJSON  = []byte("{\"error\":\"invalid json body\"}\n")
@@ -38,8 +40,10 @@ type ErrorResponse struct {
 }
 
 // LookupResponse 表示查词与写入接口的统一成功响应体。
+// Best 为综合相关性最高的最可能释义；Translations 按相关性降序排列并受 limit 截断。
 type LookupResponse struct {
 	Word         string   `json:"word"`
+	Best         string   `json:"best"`
 	Translations []string `json:"translations"`
 }
 
@@ -73,9 +77,44 @@ var jsonBufPool = sync.Pool{
 }
 
 func (h *lookupHandler) lookup(w http.ResponseWriter, r *http.Request) {
-	word := strings.TrimSpace(extractWordParam(r.URL.RawQuery))
+	rawWord, rawLimit, hasLimit := extractLookupParams(r.URL.RawQuery)
+	word := strings.TrimSpace(rawWord)
 	if word == "" {
 		writeRawJSON(w, http.StatusBadRequest, respWordEmpty)
+		return
+	}
+
+	limit := defaultLookupLimit
+	if hasLimit {
+		trimmed := strings.TrimSpace(rawLimit)
+		if trimmed != "" {
+			parsed, err := strconv.Atoi(trimmed)
+			if err != nil || parsed < 0 {
+				writeRawJSON(w, http.StatusBadRequest, respInvalidLimit)
+				return
+			}
+			limit = parsed
+		}
+	}
+
+	// 在栈缓冲中单遍收集 translations JSON 元素并捕获第 0 条作为 best，常规查询 0 堆分配。
+	var trStack [512]byte
+	trBuf := trStack[:0]
+	var best string
+	count := 0
+
+	found := h.store.VisitMeaningsLimit(word, limit, func(tr string) {
+		if count == 0 {
+			best = tr
+		} else {
+			trBuf = append(trBuf, ',')
+		}
+		trBuf = appendJSONString(trBuf, tr)
+		count++
+	})
+
+	if !found {
+		writeRawJSON(w, http.StatusNotFound, respWordNotFound)
 		return
 	}
 
@@ -84,27 +123,12 @@ func (h *lookupHandler) lookup(w http.ResponseWriter, r *http.Request) {
 
 	buf = append(buf, `{"word":`...)
 	buf = appendJSONString(buf, word)
+	buf = append(buf, `,"best":`...)
+	buf = appendJSONString(buf, best)
 	buf = append(buf, `,"translations":[`...)
-
-	count := 0
-	found := h.store.VisitMeanings(word, func(tr string) {
-		if count > 0 {
-			buf = append(buf, ',')
-		}
-		buf = appendJSONString(buf, tr)
-		count++
-	})
-
-	if !found {
-		if cap(buf) <= maxPooledBufCap {
-			*bufPtr = buf[:0]
-			jsonBufPool.Put(bufPtr)
-		}
-		writeRawJSON(w, http.StatusNotFound, respWordNotFound)
-		return
-	}
-
+	buf = append(buf, trBuf...)
 	buf = append(buf, "]}\n"...)
+
 	writeRawJSON(w, http.StatusOK, buf)
 
 	if cap(buf) <= maxPooledBufCap {
@@ -194,8 +218,9 @@ func (h *lookupHandler) healthz(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// extractWordParam 直接从 RawQuery 提取第一个 word 参数值，避免为每次查询分配 url.Values map。
-func extractWordParam(rawQuery string) string {
+// extractLookupParams 直接从 RawQuery 提取第一个 word 与 limit 参数，避免为每次查询分配 url.Values map。
+func extractLookupParams(rawQuery string) (word string, limit string, hasLimit bool) {
+	gotWord := false
 	for rawQuery != "" {
 		var part string
 		if idx := strings.IndexByte(rawQuery, '&'); idx >= 0 {
@@ -216,33 +241,57 @@ func extractWordParam(rawQuery string) string {
 		} else {
 			key = part
 		}
-		if key != "word" {
-			if strings.IndexByte(key, '%') < 0 && strings.IndexByte(key, '+') < 0 {
-				continue
-			}
+		if strings.IndexByte(key, '%') >= 0 || strings.IndexByte(key, '+') >= 0 {
 			unescapedKey, err := url.QueryUnescape(key)
-			if err != nil || unescapedKey != "word" {
+			if err != nil {
 				continue
 			}
+			key = unescapedKey
 		}
-		if strings.IndexByte(val, '%') < 0 && strings.IndexByte(val, '+') < 0 {
-			return val
+
+		switch key {
+		case "word":
+			if !gotWord {
+				gotWord = true
+				word = unescapeFast(val)
+			}
+		case "limit":
+			if !hasLimit {
+				hasLimit = true
+				limit = unescapeFast(val)
+			}
 		}
-		unescapedVal, err := url.QueryUnescape(val)
-		if err != nil {
-			return ""
+		if gotWord && hasLimit {
+			break
 		}
-		return unescapedVal
 	}
-	return ""
+	return word, limit, hasLimit
+}
+
+func unescapeFast(val string) string {
+	if strings.IndexByte(val, '%') < 0 && strings.IndexByte(val, '+') < 0 {
+		return val
+	}
+	unescaped, err := url.QueryUnescape(val)
+	if err != nil {
+		return ""
+	}
+	return unescaped
 }
 
 func writeLookupResponse(w http.ResponseWriter, status int, word string, translations []string) {
 	bufPtr := jsonBufPool.Get().(*[]byte)
 	buf := (*bufPtr)[:0]
 
+	var best string
+	if len(translations) > 0 {
+		best = translations[0]
+	}
+
 	buf = append(buf, `{"word":`...)
 	buf = appendJSONString(buf, word)
+	buf = append(buf, `,"best":`...)
+	buf = appendJSONString(buf, best)
 	buf = append(buf, `,"translations":[`...)
 	for i, tr := range translations {
 		if i > 0 {

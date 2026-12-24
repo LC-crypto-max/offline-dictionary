@@ -204,8 +204,8 @@ func LoadSources(paths []string, opts Options) (*dict.Store, dict.Stats, error) 
 	builder := dict.NewBuilder(200000, opts.MaxMeanings)
 	var totalStats dict.Stats
 
-	for _, p := range paths {
-		parsed, skipped, err := loadSingleSourceInto(p, builder)
+	for idx, p := range paths {
+		parsed, skipped, err := loadSingleSourceInto(p, builder, idx)
 		if err != nil {
 			return nil, totalStats, fmt.Errorf("加载词库 %q 失败: %w", p, err)
 		}
@@ -227,13 +227,14 @@ func LoadSources(paths []string, opts Options) (*dict.Store, dict.Stats, error) 
 	return store, totalStats, nil
 }
 
-func loadSingleSourceInto(path string, builder *dict.Builder) (parsed int, skipped int, err error) {
+func loadSingleSourceInto(path string, builder *dict.Builder, sourceIdx int) (parsed int, skipped int, err error) {
 	kind, isGzip := detectSourceKind(path)
 	if kind == sourceUnknown {
 		return 0, 0, fmt.Errorf("不支持的词库文件格式: %s（支持 .odict/.odict.gz/.u8/.zip/.jsonl/.jsonl.gz/.tsv/.tsv.gz/.csv/.csv.gz）", filepath.Base(path))
 	}
 
 	if kind == sourceODict {
+		builder.SetSource(sourceIdx, dict.SourceODict)
 		bi, stats, err := codec.LoadFile(path)
 		if err != nil {
 			return 0, 0, err
@@ -246,7 +247,7 @@ func loadSingleSourceInto(path string, builder *dict.Builder) (parsed int, skipp
 	}
 
 	if kind == sourceZip {
-		return loadZipSourceInto(path, builder)
+		return loadZipSourceInto(path, builder, sourceIdx)
 	}
 
 	f, err := os.Open(path)
@@ -265,10 +266,10 @@ func loadSingleSourceInto(path string, builder *dict.Builder) (parsed int, skipp
 		r = gr
 	}
 
-	return loadReaderByKindInto(r, kind, builder, filepath.Base(path))
+	return loadReaderByKindInto(r, kind, builder, filepath.Base(path), sourceIdx)
 }
 
-func loadZipSourceInto(path string, builder *dict.Builder) (int, int, error) {
+func loadZipSourceInto(path string, builder *dict.Builder, sourceIdx int) (int, int, error) {
 	zr, err := zip.OpenReader(path)
 	if err != nil {
 		return 0, 0, fmt.Errorf("打开压缩包失败: %w", err)
@@ -316,6 +317,7 @@ func loadZipSourceInto(path string, builder *dict.Builder) (int, int, error) {
 
 		var p, s int
 		if kind == sourceODict {
+			builder.SetSource(sourceIdx, dict.SourceODict)
 			bi, stats, rErr := codec.Read(r)
 			if rErr != nil {
 				if gr != nil {
@@ -331,7 +333,7 @@ func loadZipSourceInto(path string, builder *dict.Builder) (int, int, error) {
 				p = added
 			}
 		} else {
-			p, s, err = loadReaderByKindInto(r, kind, builder, zf.Name)
+			p, s, err = loadReaderByKindInto(r, kind, builder, zf.Name, sourceIdx)
 		}
 		if gr != nil {
 			_ = gr.Close()
@@ -346,15 +348,18 @@ func loadZipSourceInto(path string, builder *dict.Builder) (int, int, error) {
 	return totalParsed, totalSkipped, nil
 }
 
-func loadReaderByKindInto(r io.Reader, kind sourceKind, builder *dict.Builder, sourceName string) (int, int, error) {
+func loadReaderByKindInto(r io.Reader, kind sourceKind, builder *dict.Builder, sourceName string, sourceIdx int) (int, int, error) {
 	switch kind {
 	case sourceCEDICT:
+		builder.SetSource(sourceIdx, dict.SourceCEDICT)
 		return LoadCEDICTInto(r, builder, sourceName)
 	case sourceJSONL:
-		return LoadJSONLInto(r, builder, sourceName)
+		return LoadJSONLInto(r, builder, sourceName, sourceIdx)
 	case sourceTSV:
+		builder.SetSource(sourceIdx, dict.SourceCustom)
 		return LoadTSVInto(r, builder, sourceName)
 	case sourceCSV:
+		builder.SetSource(sourceIdx, dict.SourceCustom)
 		return LoadCSVInto(r, builder, sourceName)
 	default:
 		return 0, 0, fmt.Errorf("未实现的词库格式: %v", kind)

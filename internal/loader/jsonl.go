@@ -38,7 +38,7 @@ type jsonlRecord struct {
 }
 
 // LoadJSONLInto 流式读取 JSONL（无单行长度上限，安全兼容 Kaikki.org 大单字词条）。
-func LoadJSONLInto(r io.Reader, builder *dict.Builder, sourceName string) (parsed int, skipped int, err error) {
+func LoadJSONLInto(r io.Reader, builder *dict.Builder, sourceName string, sourceIdx int) (parsed int, skipped int, err error) {
 	reader := bufio.NewReaderSize(r, 128*1024)
 	lineNum := 0
 
@@ -52,7 +52,7 @@ func LoadJSONLInto(r io.Reader, builder *dict.Builder, sourceName string) (parse
 				if uErr := json.Unmarshal([]byte(line), &rec); uErr != nil {
 					skipped++
 					log.Printf("警告: JSONL %s 第 %d 行解析失败已跳过: %v", sourceName, lineNum, uErr)
-				} else if ok := ingestJSONLRecord(&rec, builder); ok {
+				} else if ok := ingestJSONLRecord(&rec, builder, sourceIdx); ok {
 					parsed++
 				}
 			}
@@ -67,9 +67,10 @@ func LoadJSONLInto(r io.Reader, builder *dict.Builder, sourceName string) (parse
 	return parsed, skipped, nil
 }
 
-func ingestJSONLRecord(rec *jsonlRecord, builder *dict.Builder) bool {
+func ingestJSONLRecord(rec *jsonlRecord, builder *dict.Builder, sourceIdx int) bool {
 	// 1. 通用自定义 JSONL：包含 translation / translations 字段
 	if rec.Translation != "" || len(rec.Translations) > 0 {
+		builder.SetSource(sourceIdx, dict.SourceCustom)
 		candidates := make([]string, 0, len(rec.Translations)+1)
 		if rec.Translation != "" {
 			candidates = append(candidates, rec.Translation)
@@ -106,6 +107,7 @@ func ingestJSONLRecord(rec *jsonlRecord, builder *dict.Builder) bool {
 	if len(rec.Senses) == 0 {
 		return false
 	}
+	builder.SetSource(sourceIdx, dict.SourceKaikki)
 	if rec.LangCode != "" && !strings.EqualFold(rec.LangCode, "zh") {
 		return false
 	}

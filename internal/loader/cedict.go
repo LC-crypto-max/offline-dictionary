@@ -111,6 +111,7 @@ func LoadCEDICTInto(r io.Reader, builder *dict.Builder, sourceName string) (pars
 // LoadCEDICT 从任意 io.Reader 流式解析 CC-CEDICT 并构建紧凑只读词典存储。
 func LoadCEDICT(r io.Reader) (*dict.Store, dict.Stats, error) {
 	builder := dict.NewBuilder(200000, 0)
+	builder.SetSource(0, dict.SourceCEDICT)
 	parsed, skipped, err := LoadCEDICTInto(r, builder, "")
 	stats := dict.Stats{
 		LinesParsed:   parsed,

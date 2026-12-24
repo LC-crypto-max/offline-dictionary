@@ -15,6 +15,7 @@
 - **零外部依赖，单二进制交付**：`CGO_ENABLED=0` 静态交叉编译，单个可执行文件同时提供 `serve`（HTTP 服务）、`build`（多源词库离线编译器）与 `compact`（增量日志压缩）三个子命令。
 - **多词库优先级叠加**：支持通过 `-dict` 或 `-dict-dir`（如 `10-custom.tsv`、`50-cedict.zip`、`80-kaikki-zh.jsonl.gz`）按优先级合并多个本地词库，自动去重并限制单条最大释义数。
 - **离线预编译二进制格式（`.odict` / `.odict.gz`）**：内置确定性二进制编解码器与 IEEE CRC32 校验，线上启动跳过文本/JSON 解析与临时构建表，消除启动期峰值内存膨胀。
+- **离线相关性打分与去噪排序**：在 `build`/加载阶段自动过滤 `CL:` 量词（含内联 `(CL:...)`）、`variant of`、`see also` 等词典噪音，结合**多词库共识投票 + 来源权威权重 + 简洁度/专名降权 + 内置高频英文词加权**综合打分排序；查词默认只返回最可能的 1 条（`limit=1`）并直出 `best` 字段，运行期零额外打分开销。
 - **低内存、低 GC 扫描与无锁读路径**：
   - **基线层**：单块不可变字节 `arena` + 无指针 `[]TextSpan` 释义池（Go GC `noscan`）+ 繁简同义共享区间；HTTP 热路径通过 `VisitMeanings` 零反射直拼 JSON，**0 锁、0 切片分配**。
   - **增量层**：64 分片 `atomic.Pointer` 不可变快照（分片 COW），启动批量重放复杂度为 $O(N)$，运行期写入先 `fsync` 落盘再仅替换命中的 `1/64` 分片。
@@ -31,7 +32,7 @@ flowchart LR
         S2["CC-CEDICT (.u8 / .zip)"]
         S3["Kaikki.org Wiktionary (.jsonl.gz)"]
         S1 & S2 & S3 --> L["internal/loader<br/>多格式解析 + 优先级合并"]
-        L --> B["internal/dict.Builder<br/>去重 + 繁简共享区间压缩"]
+        L --> B["internal/dict.Builder<br/>去噪 + 综合打分排序 + 共享区间压缩"]
         B --> C["internal/codec<br/>序列化 + CRC32"]
         C --> O[("dictionary.odict.gz")]
     end
@@ -53,13 +54,12 @@ flowchart LR
 
 | 指标 | 实测结果 |
 | --- | --- |
-| 文本解析加载耗时（`.u8`） | ~170–230 ms |
-| 预编译 `.odict` 直载耗时（11.16 MB） | **~17 ms**（分配 ~15.0 MB / 532 allocs，峰值 ≈ 常驻） |
-| 预编译 `.odict.gz` 直载耗时（5.80 MB） | **~75–110 ms** |
-| 常驻堆内存增量（`HeapAlloc`） | **~14.8 MB**（新增 `HeapObjects` ~500 个） |
-| 内存查词热路径（`VisitMeanings`） | **~14 ns/op，0 B/op，0 allocs/op** |
-| 完整 HTTP 查词（`GET /api/v1/lookup`） | **~2.0 μs/op** |
-| 10,000 条自定义增量启动重放 | **~8–11 ms**（$O(N)$ 分片批量发布） |
+| 预编译 `.odict` 直载耗时（10.96 MB） | **~13 ms**（分配 ~14.8 MB / 532 allocs，峰值 ≈ 常驻） |
+| 预编译 `.odict.gz` 直载耗时（5.70 MB） | **~72 ms** |
+| 常驻堆内存增量（`HeapAlloc`） | **~14.5 MB**（新增 `HeapObjects` ~500 个） |
+| 内存查词热路径（`VisitMeanings`） | **~13.8 ns/op，0 B/op，0 allocs/op** |
+| 完整 HTTP 查词（`GET /api/v1/lookup`，默认 `limit=1`） | **~2.3 μs/op** |
+| 10,000 条自定义增量启动重放 | **~8–10 ms**（$O(N)$ 分片批量发布） |
 
 ---
 
@@ -168,19 +168,28 @@ traditional,simplified,translations
 
 ### `GET /api/v1/lookup` — 查词
 
+支持参数：
+- `word`（必填）：待查中文词头（自动去首尾空白）。
+- `limit`（可选，默认 `1`）：返回释义条数上限；默认 `1` 只返回综合打分最高的 1 条，传 `limit=0` 返回全部已排序释义，传正整数（如 `limit=3`）返回前 N 条。
+
 ```sh
+# 默认（limit=1）：仅返回最可能的 1 条释义与 best 字段
 curl -i -G --data-urlencode "word=苹果" http://127.0.0.1:8080/api/v1/lookup
+
+# 获取全部候选释义（已去噪并按相关性降序排列）
+curl -i -G --data-urlencode "word=苹果" --data-urlencode "limit=0" http://127.0.0.1:8080/api/v1/lookup
 ```
 
 | 状态码 | 场景 | 响应示例 |
 | --- | --- | --- |
-| `200` | 命中（简/繁/自定义词，自动去首尾空白） | `{"word":"苹果","translations":["Apple (American tech company)","apple","CL:個\|个[ge4],顆\|颗[ke1]"]}` |
-| `400` | 缺少 `word` 或全空白 | `{"error":"word is empty"}` |
+| `200` | 命中（默认 `limit=1`） | `{"word":"苹果","best":"apple","translations":["apple"]}` |
+| `200` | 命中（`limit=0` 全量） | `{"word":"苹果","best":"apple","translations":["apple","Apple (American tech company)"]}` |
+| `400` | 缺少 `word` 或 `limit` 非法（负数/非整数） | `{"error":"word is empty"}` / `{"error":"invalid limit, expected non-negative integer"}` |
 | `404` | 未收录（附新增提交引导） | `{"error":"word not found","hint":"可通过 POST /api/v1/lookup 提交 {\"word\":\"...\",\"translations\":[\"...\"]} 新增释义"}` |
 
-### `POST /api/v1/lookup` — 新增 / 追加释义
+### `POST /api/v1/lookup` — 新增 / 置顶自定义释义
 
-支持单条（`translation`）或多条（`translations`），自动去空白、去重并 `fsync` 落盘：
+支持单条（`translation`）或多条（`translations`），自动去空白、去重并 `fsync` 落盘；新提交的释义会自动**置顶成为最新 `best`**：
 
 ```sh
 curl -i -X POST http://127.0.0.1:8080/api/v1/lookup \
@@ -188,8 +197,8 @@ curl -i -X POST http://127.0.0.1:8080/api/v1/lookup \
   -d '{"word":"苹果","translations":["Apple tech giant"]}'
 ```
 
-- `201 Created`：新增全新词条，返回 `{"word":"...","translations":[...]}`。
-- `200 OK`：给已有词追加释义或幂等重复提交，返回合并去重后的最新列表。
+- `201 Created`：新增全新词条，返回 `{"word":"...","best":"...","translations":[...]}`。
+- `200 OK`：给已有词置顶新增释义或幂等重复提交，返回合并去重后的最新列表。
 - `400` / `401` / `413`：参数或 JSON 非法 / 写令牌缺失或错误 / 请求体超过 `16 KB`。
 
 ### `GET /healthz` — 健康检查
@@ -249,6 +258,7 @@ curl http://127.0.0.1:8080/healthz
 ├── internal/
 │   ├── dict/
 │   │   ├── index.go                  # 只读紧凑索引（arena + noscan TextSpan 池）与 Builder
+│   │   ├── rank.go                   # 离线去噪过滤、多源共识投票与内置高频英文词打分排序
 │   │   └── store.go                  # 双层存储、64 分片 COW 增量层、JSONL 持久化与压缩
 │   ├── codec/
 │   │   └── odict.go                  # 确定性 .odict / .odict.gz 二进制编解码与 CRC32 校验
