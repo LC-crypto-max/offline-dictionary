@@ -23,7 +23,7 @@ type SegmentToken struct {
 // SegmentAndTranslate 使用基于自有词典的 DAG + 动态规划最优路径对句子切词，并逐词查库拼接大致英文译文。
 // 返回：拼接后的大致英文译文、切分词元列表、以及是否至少命中一个词典词条。
 func (s *Store) SegmentAndTranslate(text string) (string, []SegmentToken, bool) {
-	text = strings.TrimSpace(text)
+	text = CleanQuery(text)
 	if text == "" {
 		return "", nil, false
 	}

@@ -22,7 +22,25 @@ const (
 	odictMagic      = "ODIC"
 	odictVersion    = uint16(1)
 	odictHeaderSize = 48
+
+	// 防止损坏或恶意构造的 .odict 文件头声明超大长度导致 OOM 崩溃
+	maxODictArenaBytes = 1 << 30 // 1 GiB
+	maxODictEntries    = 20_000_000
+	maxODictMeanings   = 100_000_000
 )
+
+// HeaderInfo 描述预编译 .odict(.gz) 文件头的元信息（供 inspect 子命令查看）。
+type HeaderInfo struct {
+	Version       uint16
+	Headwords     uint32
+	Meanings      uint32
+	ArenaBytes    uint64
+	LinesParsed   uint64
+	SourcesLoaded uint32
+	PayloadCRC32  uint32
+	Compressed    bool
+	FileSizeBytes int64
+}
 
 type odictEntryRec struct {
 	key        string
@@ -199,8 +217,14 @@ func Read(r io.Reader) (*dict.BaseIndex, dict.Stats, error) {
 	sourcesCount := binary.LittleEndian.Uint32(hdr[32:36])
 	expectedCRC := binary.LittleEndian.Uint32(hdr[36:40])
 
-	if arenaSize > math.MaxUint32 {
-		return nil, dict.Stats{}, fmt.Errorf(".odict arena 体积异常: %d", arenaSize)
+	if arenaSize > maxODictArenaBytes {
+		return nil, dict.Stats{}, fmt.Errorf(".odict arena 体积超出安全上限: %d 字节（上限 %d）", arenaSize, maxODictArenaBytes)
+	}
+	if entryCount > maxODictEntries {
+		return nil, dict.Stats{}, fmt.Errorf(".odict 词头数量超出安全上限: %d（上限 %d）", entryCount, maxODictEntries)
+	}
+	if meaningCount > maxODictMeanings {
+		return nil, dict.Stats{}, fmt.Errorf(".odict 释义数量超出安全上限: %d（上限 %d）", meaningCount, maxODictMeanings)
 	}
 
 	hasher := crc32.NewIEEE()
@@ -240,6 +264,10 @@ func Read(r io.Reader) (*dict.BaseIndex, dict.Stats, error) {
 	}
 
 	entries := make(map[string]dict.MeaningSpan, int(entryCount))
+	sortedKeys := make([]dict.TextSpan, 0, int(entryCount))
+	keysSorted := true
+	var prevKey string
+
 	const entryBatch = 4096
 	entryBuf := make([]byte, entryBatch*16)
 	for i := uint32(0); i < entryCount; {
@@ -265,6 +293,11 @@ func Read(r io.Reader) (*dict.BaseIndex, dict.Stats, error) {
 			}
 			key := arena[kOff : kOff+kLen]
 			entries[key] = dict.MeaningSpan{Offset: sOff, Length: sLen}
+			if keysSorted && len(sortedKeys) > 0 && strings.Compare(prevKey, key) > 0 {
+				keysSorted = false
+			}
+			prevKey = key
+			sortedKeys = append(sortedKeys, dict.TextSpan{Offset: kOff, Length: kLen})
 		}
 		i += n
 	}
@@ -273,7 +306,13 @@ func Read(r io.Reader) (*dict.BaseIndex, dict.Stats, error) {
 		return nil, dict.Stats{}, fmt.Errorf(".odict 校验和不匹配: got=0x%08x want=0x%08x（文件可能损坏）", gotCRC, expectedCRC)
 	}
 
-	bi := dict.NewBaseIndex(arena, meaningSpans, entries)
+	if !keysSorted {
+		slices.SortFunc(sortedKeys, func(a, b dict.TextSpan) int {
+			return strings.Compare(arena[a.Offset:a.Offset+a.Length], arena[b.Offset:b.Offset+b.Length])
+		})
+	}
+
+	bi := dict.NewBaseIndexWithSortedKeys(arena, meaningSpans, sortedKeys, entries)
 	stats := dict.Stats{
 		LinesParsed:   int(linesParsed),
 		Headwords:     len(entries),
@@ -365,6 +404,67 @@ func LoadFile(path string) (*dict.BaseIndex, dict.Stats, error) {
 	}
 
 	return Read(r)
+}
+
+// InspectFile 校验并读取 .odict / .odict.gz 文件头与完整 CRC32 完整性，返回摘要信息。
+func InspectFile(path string) (HeaderInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return HeaderInfo{}, fmt.Errorf("打开预编译词库 %q 失败: %w", path, err)
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return HeaderInfo{}, err
+	}
+
+	br := bufio.NewReaderSize(f, 64*1024)
+	var r io.Reader = br
+	compressed := false
+	if magic, pErr := br.Peek(2); pErr == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		compressed = true
+		gr, gErr := gzip.NewReader(br)
+		if gErr != nil {
+			return HeaderInfo{}, fmt.Errorf("解压预编译词库 %q 失败: %w", path, gErr)
+		}
+		defer gr.Close()
+		r = gr
+	}
+
+	var hdr [odictHeaderSize]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return HeaderInfo{}, fmt.Errorf("读取 .odict 文件头失败: %w", err)
+	}
+	if string(hdr[0:4]) != odictMagic {
+		return HeaderInfo{}, fmt.Errorf("非法的 .odict 文件头标识: %q", string(hdr[0:4]))
+	}
+	version := binary.LittleEndian.Uint16(hdr[4:6])
+	if version != odictVersion {
+		return HeaderInfo{}, fmt.Errorf("不支持的 .odict 版本: %d（当前支持 v%d）", version, odictVersion)
+	}
+
+	info := HeaderInfo{
+		Version:       version,
+		Headwords:     binary.LittleEndian.Uint32(hdr[8:12]),
+		Meanings:      binary.LittleEndian.Uint32(hdr[12:16]),
+		ArenaBytes:    binary.LittleEndian.Uint64(hdr[16:24]),
+		LinesParsed:   binary.LittleEndian.Uint64(hdr[24:32]),
+		SourcesLoaded: binary.LittleEndian.Uint32(hdr[32:36]),
+		PayloadCRC32:  binary.LittleEndian.Uint32(hdr[36:40]),
+		Compressed:    compressed,
+		FileSizeBytes: st.Size(),
+	}
+
+	// 流式校验完整 payload CRC32（无需把整个词库装进内存）
+	hasher := crc32.NewIEEE()
+	if _, err := io.Copy(hasher, r); err != nil {
+		return HeaderInfo{}, fmt.Errorf("校验 .odict 数据流失败: %w", err)
+	}
+	if got := hasher.Sum32(); got != info.PayloadCRC32 {
+		return HeaderInfo{}, fmt.Errorf(".odict 校验和不匹配: got=0x%08x want=0x%08x（文件可能损坏）", got, info.PayloadCRC32)
+	}
+	return info, nil
 }
 
 // IsODictPath 判断路径是否为 .odict 或 .odict.gz 文件。

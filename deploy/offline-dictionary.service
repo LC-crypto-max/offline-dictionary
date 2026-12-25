@@ -16,9 +16,11 @@ Environment=DICT_PATH=/opt/offline-dictionary/data/dictionary.odict.gz
 Environment=CUSTOM_DICT_PATH=/opt/offline-dictionary/data/custom_entries.jsonl
 Environment=MAX_MEANINGS=20
 Environment=ACCESS_LOG=false
-# 如需限制 POST /api/v1/lookup 写权限，取消下面注释并替换为强口令
+Environment=LOG_FORMAT=json
+# 如需限制 POST/DELETE /api/v1/lookup 写权限并启用 HTTP 热重载，取消下面注释并替换为强口令
 # Environment=WRITE_TOKEN=replace-with-strong-token
 ExecStart=/opt/offline-dictionary/offline-dictionary
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=15s

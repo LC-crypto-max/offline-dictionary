@@ -30,11 +30,12 @@ type MeaningSpan struct {
 }
 
 // BaseIndex 是启动时构建或从 .odict 直接装载的不可变紧凑词典索引。
-// 所有字符串字节集中在单块 arena 中，释义偏移表采用无指针 []TextSpan 存储，大幅降低内存与 GC 扫描开销。
+// 所有字符串字节集中在单块 arena 中，释义偏移表与有序词头偏移表均采用无指针 []TextSpan 存储（Go GC 标记为 noscan）。
 // 每个词头的释义区间已按离线综合相关性得分降序排列，索引 0 即为最可能释义。
 type BaseIndex struct {
 	arena        string
 	meaningSpans []TextSpan
+	sortedKeys   []TextSpan // 按 UTF-8 字节序排列的词头区间，支持 O(log N) 前缀补全且零指针
 	entries      map[string]MeaningSpan
 }
 
@@ -42,14 +43,69 @@ var emptyStrings = []string{}
 
 // NewBaseIndex 使用已构建完成的 arena、释义区间表和词头索引表组装只读 BaseIndex。
 func NewBaseIndex(arena string, meaningSpans []TextSpan, entries map[string]MeaningSpan) *BaseIndex {
+	return NewBaseIndexWithSortedKeys(arena, meaningSpans, nil, entries)
+}
+
+// NewBaseIndexWithSortedKeys 允许调用方（如 Compact / .odict 反序列化）直接传入已按字典序排好的词头偏移表，避免二次排序。
+func NewBaseIndexWithSortedKeys(arena string, meaningSpans []TextSpan, sortedKeys []TextSpan, entries map[string]MeaningSpan) *BaseIndex {
 	if entries == nil {
 		entries = make(map[string]MeaningSpan)
+	}
+	if len(sortedKeys) == 0 && len(entries) > 0 && len(arena) > 0 {
+		sortedKeys = buildSortedKeySpans(arena, entries)
 	}
 	return &BaseIndex{
 		arena:        arena,
 		meaningSpans: meaningSpans,
+		sortedKeys:   sortedKeys,
 		entries:      entries,
 	}
+}
+
+func buildSortedKeySpans(arena string, entries map[string]MeaningSpan) []TextSpan {
+	arenaBase := uintptr(unsafe.Pointer(unsafe.StringData(arena)))
+	arenaEnd := arenaBase + uintptr(len(arena))
+	spans := make([]TextSpan, 0, len(entries))
+	for k := range entries {
+		if len(k) == 0 {
+			continue
+		}
+		kPtr := uintptr(unsafe.Pointer(unsafe.StringData(k)))
+		if kPtr < arenaBase || kPtr+uintptr(len(k)) > arenaEnd {
+			return nil
+		}
+		spans = append(spans, TextSpan{
+			Offset: uint32(kPtr - arenaBase),
+			Length: uint32(len(k)),
+		})
+	}
+	slices.SortFunc(spans, func(a, b TextSpan) int {
+		ka := arena[a.Offset : a.Offset+a.Length]
+		kb := arena[b.Offset : b.Offset+b.Length]
+		return strings.Compare(ka, kb)
+	})
+	return spans
+}
+
+// PrefixWords 使用 O(log N) 二分查找返回以 prefix 开头的前 limit 个词头（0 额外 Trie 内存与 GC 指针）。
+func (bi *BaseIndex) PrefixWords(prefix string, limit int) []string {
+	if bi == nil || prefix == "" || limit <= 0 || len(bi.sortedKeys) == 0 {
+		return nil
+	}
+	idx, _ := slices.BinarySearchFunc(bi.sortedKeys, prefix, func(ts TextSpan, target string) int {
+		k := bi.arena[ts.Offset : ts.Offset+ts.Length]
+		return strings.Compare(k, target)
+	})
+	out := make([]string, 0, min(limit, 16))
+	for i := idx; i < len(bi.sortedKeys) && len(out) < limit; i++ {
+		ts := bi.sortedKeys[i]
+		k := bi.arena[ts.Offset : ts.Offset+ts.Length]
+		if !strings.HasPrefix(k, prefix) {
+			break
+		}
+		out = append(out, k)
+	}
+	return out
 }
 
 // Arena 返回只读连续字符串字节池（供二进制编解码器使用）。
@@ -373,13 +429,37 @@ func (b *Builder) Compact() (*BaseIndex, error) {
 	// 冻结后不再写入 buf，词头和释义共享同一块只读字节池。
 	arena := unsafe.String(unsafe.SliceData(buf), len(buf))
 	entries := make(map[string]MeaningSpan, len(words))
+	sortedKeys := make([]TextSpan, len(words))
 	offset := 0
 	for i, word := range words {
 		end := offset + len(word)
 		entries[arena[offset:end]] = spans[roots[i]]
+		sortedKeys[i] = TextSpan{Offset: uint32(offset), Length: uint32(len(word))}
 		offset = end
 	}
-	return NewBaseIndex(arena, meaningSpans, entries), nil
+	return NewBaseIndexWithSortedKeys(arena, meaningSpans, sortedKeys, entries), nil
+}
+
+// CleanQuery 清理用户查询词头中的首尾空白及常见不可见零宽字符（如从网页/PDF 复制带入的 ZWSP/BOM）。
+func CleanQuery(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.ContainsAny(s, "\u200B\u200C\u200D\uFEFF") {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\u200B', '\u200C', '\u200D', '\uFEFF':
+			continue
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(sb.String())
 }
 
 // CleanMeanings 去除释义切片中的首尾空白、空项与重复项，保持原有顺序。

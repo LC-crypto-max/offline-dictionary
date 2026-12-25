@@ -73,9 +73,14 @@ $word = [uri]::EscapeDataString('车站')
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `GET` | `/api/v1/lookup` | 查询一个完整词头 |
-| `POST` | `/api/v1/lookup` | 新建词头或为已有词头补充释义 |
-| `GET` | `/healthz` | 查看服务状态和词库统计 |
+| `GET` | `/api/v1/lookup` | 查询完整词头（支持 `?limit=N`、`ETag`/`304` 缓存与整句切词兜底） |
+| `POST` | `/api/v1/lookup` | 新建词头或为已有词头置顶补充释义 |
+| `DELETE` | `/api/v1/lookup` | 撤销指定词头的运行期自定义覆盖（恢复基线或移除新词） |
+| `POST` | `/api/v1/lookup/batch` | 单次请求批量查询最多 100 个词头或句子 |
+| `GET` | `/api/v1/suggest` | 基于有序词头二分查找的 $O(\log N)$ 前缀补全建议 |
+| `POST` | `/api/v1/admin/reload` | 零停机热重载词库（需配置 `WRITE_TOKEN` 并鉴权） |
+| `GET` | `/healthz` | 查看服务状态、词库统计、重载次数与运行时长 |
+| `GET` | `/metrics` | 输出 Prometheus 文本格式运行指标 |
 
 ### 补充译法
 
@@ -103,7 +108,39 @@ curl -G http://127.0.0.1:8080/api/v1/lookup \
   --data-urlencode 'limit=0'
 ```
 
-`word` 必填。`limit` 默认值为 `1`，正整数表示最多返回多少条，`0` 返回当前保留的全部释义。`best` 始终取结果的第一条。对于多义词，调用方可根据上下文从 `translations` 中选择。当完整词头未命中且输入包含可切分的已收录词条时，接口会自动兜底返回切词拼接后的大致英文译文（`best` 与单元素 `translations`）；若仍需固定精确译法，可通过 `POST /api/v1/lookup` 补录覆盖。
+`word` 必填（自动忽略首尾空白与不可见零宽字符）。`limit` 默认值为 `1`，正整数表示最多返回多少条，`0` 返回当前保留的全部释义。`best` 始终取结果的第一条。响应自带轻量弱 `ETag` 与 `Cache-Control: no-cache`，客户端携带 `If-None-Match` 命中时返回 `304 Not Modified`。当完整词头未命中且输入包含可切分的已收录词条时，接口会自动兜底返回切词拼接后的大致英文译文（响应附带 `"fallback":true`）；若仍需固定精确译法，可通过 `POST /api/v1/lookup` 补录覆盖。
+
+### 撤销自定义覆盖
+
+```sh
+curl -i -X DELETE -G --data-urlencode 'word=车站' http://127.0.0.1:8080/api/v1/lookup
+```
+
+撤销运行期对指定词头的自定义覆盖并向增量日志追加墓碑记录：若词头存在于静态基线则返回 `{"word":"车站","deleted":true,"restored_base":true}` 并恢复基线释义；若为纯自定义新词则彻底移除；无自定义覆盖时返回 `404`。配置了 `WRITE_TOKEN` 时同样需要写令牌鉴权。
+
+### 批量查词与前缀补全
+
+```sh
+# 批量查询（最多 100 词；limit 可选，默认 1，0 为全部）
+curl -X POST http://127.0.0.1:8080/api/v1/lookup/batch \
+  -H 'Content-Type: application/json' \
+  -d '{"words":["车站","请稍等"],"limit":1}'
+
+# 前缀补全建议（limit 默认 10，最大 50，同样支持 ETag / 304）
+curl -G http://127.0.0.1:8080/api/v1/suggest \
+  --data-urlencode 'q=车' --data-urlencode 'limit=5'
+```
+
+### 零停机热重载与观测指标
+
+更新静态索引或增减 `dicts.d/` 词库文件后，无需重启进程即可原子切换新词库（加载失败时自动保留旧快照）：
+
+- **Linux 信号触发**：`sudo systemctl reload offline-dictionary`（向主进程发送 `SIGHUP`）。
+- **HTTP 触发**（必须已配置 `WRITE_TOKEN`，未配置时返回 `403`）：
+  ```sh
+  curl -X POST http://127.0.0.1:8080/api/v1/admin/reload -H 'X-API-Token: <token>'
+  ```
+- **Prometheus 指标**：`curl http://127.0.0.1:8080/metrics`，包含查词总量、精确/兜底命中、未命中、304 缓存命中、批量/补全请求、写入/删除、热重载与词头规模等实时指标。
 
 ### 健康检查
 
@@ -114,7 +151,7 @@ curl http://127.0.0.1:8080/healthz
 在全新示例中完成上述写入后，服务仍有两个可查询的词头，其中一个带有自定义释义。
 
 ```json
-{"status":"ok","entries":2,"headwords":2,"custom_words":1,"sources":1}
+{"status":"ok","entries":2,"headwords":2,"custom_words":1,"sources":1,"uptime_seconds":12}
 ```
 
 `entries` 统计静态来源的有效记录，`headwords` 统计可查询的词头。一个简繁对照条目可以产生两个词头。
@@ -182,6 +219,18 @@ simplified,traditional,translations
 ./offline-dictionary compact -custom-dict data/demo-changes.jsonl
 ```
 
+### 终端离线查词与索引体检
+
+无需启动 HTTP 服务，可直接在终端验证查词效果或校验 `.odict(.gz)` 文件完整性：
+
+```sh
+# 终端查词 / 整句兜底验证
+./offline-dictionary query -dict data/demo.odict.gz 车站 "请稍等"
+
+# 流式校验 .odict(.gz) CRC32 并查看词头/释义/内存池体积统计
+./offline-dictionary inspect data/demo.odict.gz
+```
+
 ## 工作原理
 
 ```mermaid
@@ -222,8 +271,9 @@ flowchart TD
 | `-dict-dir` | `DICT_DIR` | 未指定 | 追加加载指定目录中的静态文件 |
 | `-custom-dict` | `CUSTOM_DICT_PATH` | `data/custom_entries.jsonl` | 增量日志，显式传入 `-custom-dict=""` 仅在内存中保存更新 |
 | `-max-meanings` | `MAX_MEANINGS` | `20` | 构建静态索引时的单词头释义上限 |
-| `-write-token` | `WRITE_TOKEN` | 空 | 为空时允许匿名写入 |
-| `-access-log` | `ACCESS_LOG` | `false` | 记录请求方法、路径、状态码和耗时 |
+| `-write-token` | `WRITE_TOKEN` | 空 | 为空时允许匿名 `POST`/`DELETE`，且禁用 HTTP 热重载 |
+| `-access-log` | `ACCESS_LOG` | `false` | 记录带 `X-Request-ID` 的结构化访问日志 |
+| `-log-format` | `LOG_FORMAT` | `text` | 日志格式：`text`（人类可读）或 `json`（适合日志采集） |
 
 未指定来源时，服务先扫描 `data/dicts.d/`。如果没有可用文件，就按以下顺序选择第一个存在的文件。所有路径均不可用时，服务会退出并报告错误。
 
