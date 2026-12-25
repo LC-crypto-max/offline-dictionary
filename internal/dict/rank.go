@@ -142,12 +142,15 @@ func normalizeExactKey(s string) string {
 	return strings.ToLower(strings.Join(strings.Fields(s), " "))
 }
 
-// normalizeCoreKey 提取释义的核心英文概念，用于跨词库投票共识（剔除括号补充与冠词/不定式前缀）。
+// normalizeCoreKey 提取释义的核心英文概念，用于跨词库投票共识（剔除分号副释义、括号补充与冠词/不定式前缀）。
 // 若包含专名/姓氏限定词则返回空串，避免专名错误蹭取普通词的跨库共识票。
 func normalizeCoreKey(s string) string {
 	lower := strings.ToLower(strings.TrimSpace(s))
 	if lower == "" || strings.HasPrefix(lower, "surname ") || hasProperNounQualifier(lower) {
 		return ""
+	}
+	if semi := strings.IndexByte(lower, ';'); semi > 0 {
+		lower = strings.TrimSpace(lower[:semi])
 	}
 	cleaned := stripParentheticals(lower)
 	cleaned = strings.TrimSpace(cleaned)
@@ -284,10 +287,14 @@ func scoreCandidate(c *meaningCandidate, votes int) int {
 		score += 8
 	}
 
-	// 6. 简洁度打分：1~3 词的核心译文优于冗长百科释义。
+	// 6. 简洁度打分：按首段主释义词数评估，1~3 词的核心译文优于冗长百科释义。
 	core := c.coreKey
 	if core == "" {
-		core = strings.ToLower(strings.TrimSpace(stripParentheticals(text)))
+		firstClause := text
+		if semi := strings.IndexByte(firstClause, ';'); semi > 0 {
+			firstClause = firstClause[:semi]
+		}
+		core = strings.ToLower(strings.TrimSpace(stripParentheticals(firstClause)))
 	}
 	words := strings.Fields(core)
 	switch n := len(words); {

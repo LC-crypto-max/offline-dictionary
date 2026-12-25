@@ -103,6 +103,27 @@ func (s *Store) Add(word string, newMeanings ...string) {
 	s.applyOverlaySingleLocked(word, cleaned, true, false)
 }
 
+// Has 无锁判断词头是否存在于基线或自定义增量层中（供切词 DP 高速查询使用）。
+func (s *Store) Has(word string) bool {
+	if s.customWords.Load() > 0 {
+		if st := s.shards[shardIndex(word)].state.Load(); st != nil {
+			if _, ok := st.entries[word]; ok {
+				return true
+			}
+		}
+	}
+	return s.base.Has(word)
+}
+
+// BestMeaning 无锁、零分配返回某词头排名第一的最可能释义。
+func (s *Store) BestMeaning(word string) (string, bool) {
+	var best string
+	found := s.VisitMeaningsLimit(word, 1, func(tr string) {
+		best = tr
+	})
+	return best, found
+}
+
 // Find 只读查询词头全部释义（已按相关性降序排列）。
 func (s *Store) Find(word string) ([]string, bool) {
 	if s.customWords.Load() > 0 {

@@ -114,8 +114,14 @@ func (h *lookupHandler) lookup(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if !found {
-		writeRawJSON(w, http.StatusNotFound, respWordNotFound)
-		return
+		// 精确查词未命中时，兜底启用基于自有词典的切词拼接翻译（仅对包含有效词条的多字句/短语生效）。
+		translated, ok := h.store.TranslateFallback(word)
+		if !ok {
+			writeRawJSON(w, http.StatusNotFound, respWordNotFound)
+			return
+		}
+		best = translated
+		trBuf = appendJSONString(trBuf[:0], translated)
 	}
 
 	bufPtr := jsonBufPool.Get().(*[]byte)
