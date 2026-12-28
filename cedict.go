@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 )
-
-// errNotImplemented 用于标记尚未实现的占位函数，实现完成后可移除。
-var errNotImplemented = errors.New("cedict loader not implemented")
 
 // cedictEntry 表示从 CC-CEDICT 单行文本解析出的结构化词条。
 // 通用格式参考：繁体词头 简体词头 [pin1 yin1] /释义1/释义2/
@@ -58,10 +56,8 @@ func parseCEDICTLine(line string) (cedictEntry, bool, error) {
 	// 切分 ']' 之后的释义部分并清理首尾空白
 	meaningspart := strings.TrimSpace(line[closeIdx+1:])
 	// TODO(阶段⑤-3): 按 '/' 切分英文释义，清洗每条释义首尾空白并过滤空段；若无有效释义则返回格式错误。
-	// 检测释义部分的 "/" 是否符合要求
-	// [待修正 1] 这里 len(meaningspart) < 1 存在越界隐患：若输入只有一个 "/"，长度为 1 会通过检查，
-	// 导致下一行 meaningspart[1 : 1-1] 即 [1:0] 触发 panic；成对斜杠长度至少为 2，应改为 < 2。
-	if len(meaningspart) < 1 || !strings.HasPrefix(meaningspart, "/") || !strings.HasSuffix(meaningspart, "/") {
+	// 检测释义部分的 "/" 是否符合要求（成对斜杠长度至少为 2，防止单斜杠切片 [1:0] 越界 panic）
+	if len(meaningspart) < 2 || !strings.HasPrefix(meaningspart, "/") || !strings.HasSuffix(meaningspart, "/") {
 		return cedictEntry{}, false, errors.New("invalid meanings")
 	}
 	// 去掉最外层首尾两个 '/'，取出内部的真实释义部分
@@ -72,14 +68,15 @@ func parseCEDICTLine(line string) (cedictEntry, bool, error) {
 	var meanings []string
 
 	for _, m := range raw {
-		clanned := strings.TrimSpace(m)
+		cleaned := strings.TrimSpace(m)
 
-		if clanned != "" {
-			meanings = append(meanings, clanned)
+		if cleaned != "" {
+			meanings = append(meanings, cleaned)
 		}
 	}
-	// [待修正 2] 缺少空释义拦截：若遇到 "/// " 这类全空段，循环结束后 meanings 长度为 0，
-	// 需要在组装结构体前判断 len(meanings) == 0 并返回格式错误，防止空释义进入词典索引。
+	if len(meanings) == 0 {
+		return cedictEntry{}, false, errors.New("empty meanings")
+	}
 
 	// TODO(阶段⑤-4): 返回组装好的 cedictEntry, true, nil。
 	result := cedictEntry{
@@ -110,11 +107,8 @@ func loadCEDICT(r io.Reader) (*dict, error) {
 
 		entry, parsed, err := parseCEDICTLine(line)
 		// 必须先检查 err，再检查 !parsed，否则坏行（parsed 也为 false）会被当成注释行静默跳过
-		// [待修正 3] 当前策略是打印并跳过；按开发文档建议，练习阶段遇到坏行最好直接 return nil, fmt.Errorf(...)
-		// 带上行号 linenum 和 %w 包装底层 err 中止加载，方便定位也方便通过坏行单元测试。
 		if err != nil {
-			fmt.Printf("line %d: %v\n", linenum, err)
-			continue
+			return nil, fmt.Errorf("line %d: %w", linenum, err)
 		}
 		if !parsed {
 			continue
@@ -131,10 +125,8 @@ func loadCEDICT(r io.Reader) (*dict, error) {
 	if err := lineScanner.Err(); err != nil {
 		return nil, err
 	}
-	// [待修正 4] errNotImplemented 是占位错误（完成后会删除），
-	// 这里应改为用 errors.New(...) 返回语义明确的错误（如提示未加载到任何有效词条）。
 	if validline == 0 {
-		return nil, errNotImplemented
+		return nil, errors.New("invalid CEDICT")
 	}
 
 	// TODO(阶段⑤-4): 返回构建完成的 *dict 与 nil。
@@ -146,11 +138,15 @@ func loadCEDICT(r io.Reader) (*dict, error) {
 // 文件不存在、无权限或读取失败属于启动阶段错误，应原样返回给 main() 处理。
 func loadCEDICTFile(path string) (*dict, error) {
 	// TODO(阶段⑥-1): 使用 os.Open(path) 打开本地文件，失败时返回带路径上下文的错误。
-
+	//返回文件句柄和错误
+	f, err := os.Open(path)
+	//失败分支
+	if err != nil {
+		return nil, fmt.Errorf("open %q: %w", path, err)
+	}
 	// TODO(阶段⑥-2): 使用 defer f.Close() 确保文件句柄释放。
-
+	//释放文件句柄
+	defer f.Close()
 	// TODO(阶段⑥-3): 调用 loadCEDICT(f) 并返回结果。
-
-	_ = path
-	return nil, errNotImplemented
+	return loadCEDICT(f)
 }
